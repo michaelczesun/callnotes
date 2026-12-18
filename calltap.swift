@@ -356,6 +356,19 @@ final class RecordingSession {
 
     private var levelsTimer: DispatchSourceTimer?
 
+    // Wann zuletzt auf einer der beiden Spuren etwas zu hoeren war (Rohpegel ueber
+    // soundThreshold). Damit stoppt der Watcher Aufnahmen, bei denen eine App das
+    // Mikro offen haelt, aber niemand spricht (Browser-Tab haelt Mikro die ganze Nacht).
+    var soundThreshold: Float = 0.00316 // -50 dBFS
+    // Versteckte Bereitschafts-Aufnahme: laeuft nach einem Stille-Stopp still mit,
+    // bis wieder Ton kommt (dann wird sie zur echten Aufnahme, nichts geht verloren).
+    var hidden = false
+    private let soundLock = NSLock()
+    private var _lastSound = Date()
+    private var _heardSound = false
+    var lastSound: Date { soundLock.lock(); defer { soundLock.unlock() }; return _lastSound }
+    var heardSound: Bool { soundLock.lock(); defer { soundLock.unlock() }; return _heardSound }
+
     func start(tapProcesses: [AudioObjectID]) throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try sys.start(processes: tapProcesses, outURL: dir.appendingPathComponent("system.caf"))
@@ -375,9 +388,15 @@ final class RecordingSession {
         let url = dir.appendingPathComponent("levels.json")
         t.setEventHandler { [weak self] in
             guard let self else { return }
+            let rawM = self.mic.levelAndReset
+            let rawS = self.sys.levelAndReset
+            if rawM > self.soundThreshold || rawS > self.soundThreshold {
+                self.soundLock.lock(); self._lastSound = Date(); self._heardSound = true; self.soundLock.unlock()
+            }
+            if self.hidden { return } // Bereitschaft: keine Live-Pegel fuer die UI
             // Sprache peakt typ. 0.1-0.4 -> anheben, auf 0..1 begrenzen
-            let m = min(Double(self.mic.levelAndReset) * 3.2, 1.0)
-            let s = min(Double(self.sys.levelAndReset) * 3.2, 1.0)
+            let m = min(Double(rawM) * 3.2, 1.0)
+            let s = min(Double(rawS) * 3.2, 1.0)
             let obj: [String: Any] = ["mic": m, "sys": s, "t": Date().timeIntervalSince1970]
             if let d = try? JSONSerialization.data(withJSONObject: obj) {
                 try? d.write(to: url)
@@ -420,6 +439,9 @@ struct WatchConfig {
     var minSeconds = 20
     var stopGraceSeconds = 6
     var maxHours = 4.0
+    // Aufnahme stoppen, wenn auf beiden Spuren so lange nichts zu hoeren ist (0 = aus)
+    var silenceStopSeconds = 60
+    var silenceThresholdDb = -50.0
     var outDir = "~/CallNotes"
     var postScript = ""
     // "app" = Systemaudio nur der Call-App-Familie (Haupt-App + Helper-Prozesse,
@@ -439,6 +461,9 @@ struct WatchConfig {
         if let v = obj["stopGraceSeconds"] as? Int { c.stopGraceSeconds = v }
         if let v = obj["maxHours"] as? Double { c.maxHours = v }
         if let v = obj["maxHours"] as? Int { c.maxHours = Double(v) }
+        if let v = obj["silenceStopSeconds"] as? Int { c.silenceStopSeconds = max(0, v) }
+        if let v = obj["silenceThresholdDb"] as? Double { c.silenceThresholdDb = v }
+        if let v = obj["silenceThresholdDb"] as? Int { c.silenceThresholdDb = Double(v) }
         if let v = obj["outDir"] as? String { c.outDir = v }
         if let v = obj["postScript"] as? String { c.postScript = v }
         if let v = obj["tapScope"] as? String { c.tapScope = v }
@@ -612,7 +637,7 @@ func cmdWatch(configPath: String) {
         log("Verwaiste Aufnahme nach Absturz -> failed/: \(entry.lastPathComponent)")
     }
     let post = expand(cfg.postScript)
-    log("callwatch gestartet. Apps: \(cfg.apps.joined(separator: ", ")) | min \(cfg.minSeconds)s | Stopp nach \(cfg.stopGraceSeconds)s Stille | Ausgabe \(base.path)")
+    log("callwatch gestartet. Apps: \(cfg.apps.joined(separator: ", ")) | min \(cfg.minSeconds)s | Stopp nach \(cfg.stopGraceSeconds)s ohne Mikro | Stopp nach \(cfg.silenceStopSeconds)s ohne Ton (\(Int(cfg.silenceThresholdDb)) dB) | Ausgabe \(base.path)")
 
     // Self-Test beim Start: loest den TCC-Prompt JETZT aus (nicht mitten im ersten
     // Anruf). Bewusst NUR Tap-Create/Destroy — ein voller Aggregate+IOProc-Zyklus
@@ -643,6 +668,9 @@ func cmdWatch(configPath: String) {
     // Nach "Nicht aufnehmen": diese App bis zum Ende des Anrufs nicht erneut aufnehmen
     var suppressBundle: String? = nil
     var suppressIdleSince: Date? = nil
+    // Nach Stille-Stopp: diese App haelt das Mikro noch -> naechste Aufnahme erst als Bereitschaft
+    var quietBundle: String? = nil
+    let soundThreshold = Float(pow(10.0, cfg.silenceThresholdDb / 20.0))
 
     func spawnPost(_ dir: URL) {
         guard !post.isEmpty else { log("Kein postScript konfiguriert — Aufnahme bleibt in \(dir.path)"); return }
@@ -739,6 +767,17 @@ func cmdWatch(configPath: String) {
         log("REC VERWORFEN (\(s.appBundle)) auf Nutzerwunsch — dieser Anruf wird nicht aufgenommen")
     }
 
+    // Aufnahme ohne jeden Ton: wegwerfen statt verarbeiten (nichts ins failed/, keine Notiz)
+    func dropSilent(_ s: RecordingSession, announce: Bool) {
+        let wasHidden = s.hidden
+        let dur = s.stopAndFinalize()
+        session = nil
+        silentSince = nil
+        if !wasHidden { try? FileManager.default.removeItem(at: currentCallFile) }
+        try? FileManager.default.removeItem(at: s.dir)
+        if announce { log("REC VERWORFEN \(s.appBundle) nach \(Int(dur))s — auf beiden Spuren nichts zu hoeren") }
+    }
+
     let timer = DispatchSource.makeTimerSource(queue: q)
     timer.schedule(deadline: .now() + 1, repeating: 2.0)
     timer.setEventHandler {
@@ -785,7 +824,7 @@ func cmdWatch(configPath: String) {
                 }
             }
         }
-        writeMicActive(micApp, recording: session != nil)
+        writeMicActive(micApp, recording: session.map { !$0.hidden } ?? false)
 
         // Unterdrueckung nach "Nicht aufnehmen": solange dieselbe App das Mikro haelt,
         // nicht neu starten; erst wenn der Anruf wirklich vorbei ist, wieder scharf.
@@ -810,24 +849,60 @@ func cmdWatch(configPath: String) {
                 let name = shortName(bundle, pid: procPID(obj))
                 let dir = recBase.appendingPathComponent(dirStamp(Date()) + "_" + name)
                 let s = RecordingSession(dir: dir, appBundle: bundle, appName: name)
+                s.soundThreshold = soundThreshold
+                // Nach einem Stille-Stopp haelt dieselbe App das Mikro noch: still in
+                // Bereitschaft mitschneiden, erst bei Ton als Anruf melden.
+                s.hidden = quietBundle == bundle
                 do {
                     let targets = tapTargets(trigger: obj, bundle: bundle)
                     try s.start(tapProcesses: targets)
                     session = s
-                    writeCurrentCall(s)
-                    log("REC START \(bundle.isEmpty ? name : bundle) (tap: \(targets.isEmpty ? "global" : "\(targets.count) prozess(e)")) -> \(dir.path)")
+                    if !s.hidden {
+                        writeCurrentCall(s)
+                        log("REC START \(bundle.isEmpty ? name : bundle) (tap: \(targets.isEmpty ? "global" : "\(targets.count) prozess(e)")) -> \(dir.path)")
+                    }
                 } catch {
                     lastStartError = Date()
                     log("REC START FEHLER (\(bundle)): \(error)")
                 }
+            } else if let s = session, s.hidden {
+                if s.heardSound {
+                    // Wieder Ton: die Bereitschafts-Aufnahme wird zum echten Anruf
+                    // (die Sekunden davor sind schon drin).
+                    s.hidden = false
+                    quietBundle = nil
+                    writeCurrentCall(s)
+                    log("REC START \(s.appBundle.isEmpty ? s.appName : s.appBundle) (Ton nach Stille-Pause) -> \(s.dir.path)")
+                } else if Date().timeIntervalSince(s.started) >= Double(max(cfg.silenceStopSeconds, 30)) {
+                    dropSilent(s, announce: false) // Bereitschaft rotieren, Platte bleibt frei
+                }
+            } else if let s = session, cfg.silenceStopSeconds > 0,
+                      Date().timeIntervalSince(s.lastSound) >= Double(cfg.silenceStopSeconds) {
+                // Mikro offen, aber auf beiden Spuren nichts zu hoeren
+                let secs = cfg.silenceStopSeconds
+                if s.heardSound {
+                    finish(s, reason: "\(secs)s nichts zu hoeren")
+                } else {
+                    dropSilent(s, announce: true)
+                }
+                quietBundle = s.appBundle
+                log("Mikro bleibt bei \(s.appName) offen, aber ohne Ton -> Bereitschaft, Aufnahme erst wieder bei Ton")
             } else if let s = session, Date().timeIntervalSince(s.started) > cfg.maxHours * 3600 {
                 finish(s, reason: "Maximaldauer erreicht")
             }
         } else if let s = session {
+            if s.hidden {
+                dropSilent(s, announce: false)
+                quietBundle = nil
+                return
+            }
+            quietBundle = nil
             if silentSince == nil { silentSince = Date() }
             if let ss = silentSince, Date().timeIntervalSince(ss) >= Double(cfg.stopGraceSeconds) {
                 finish(s, reason: "Anruf beendet")
             }
+        } else {
+            quietBundle = nil
         }
     }
     timer.resume()
@@ -836,7 +911,9 @@ func cmdWatch(configPath: String) {
         signal(sig, SIG_IGN)
         let src = DispatchSource.makeSignalSource(signal: sig, queue: q)
         src.setEventHandler {
-            if let s = session { finish(s, reason: "callwatch gestoppt") }
+            if let s = session {
+                if s.hidden || !s.heardSound { dropSilent(s, announce: !s.hidden) } else { finish(s, reason: "callwatch gestoppt") }
+            }
             log("callwatch beendet.")
             exit(0)
         }

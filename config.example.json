@@ -16,6 +16,8 @@
   "minSeconds": 20,
   "stopGraceSeconds": 6,
   "maxHours": 4,
+  "silenceStopSeconds": 60,
+  "silenceThresholdDb": -50,
   "tapScope": "app",
   "outDir": "~/CallNotes",
   "notesDir": "~/CallNotes/notes",

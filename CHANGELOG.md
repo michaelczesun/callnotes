@@ -4,6 +4,21 @@ All notable changes to CallNotes (macOS). Newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com); full notes per
 version are on the [Releases page](https://github.com/michaelczesun/callnotes/releases).
 
+## 1.6.0 — 2026-12-18
+### Fixed
+- **No more endless recordings of an open but silent microphone.** A browser tab that
+  kept the microphone open all night was recorded as a "call" in 4-hour pieces until
+  the disk was full (about 2 GB per hour). The recorder now listens to both tracks:
+  if nothing is audible for `silenceStopSeconds` (default 60 s, below
+  `silenceThresholdDb`, default -50 dBFS), it stops. A recording that never had any
+  sound is thrown away instead of landing in `failed/`; one that had sound is
+  processed as usual.
+- While the same app keeps the microphone open after such a stop, the recorder waits
+  in standby (a short rolling buffer, no popup, no file kept). As soon as there is
+  sound again it turns into a normal recording, including the seconds before.
+- Stopping the recorder (`launchctl bootout`, restart from the menu bar) no longer
+  starts processing of a recording without any sound.
+
 ## 1.5.1 — 2026-10-11
 ### Fixed
 - Installs created from the old example config carried `"diarizeThreshold": 0.6`, the
