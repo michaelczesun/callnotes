@@ -10,7 +10,7 @@ import AppKit
 import AVFoundation
 
 let kConfigPath = NSString(string: "~/.config/callnotes/config.json").expandingTildeInPath
-let kAppVersion = "1.6.0"
+let kAppVersion = "1.7.0"
 let kRepoURL = "https://github.com/michaelczesun/callnotes"
 
 // Capture before the process-local native-dialog override is installed.
@@ -143,6 +143,8 @@ final class Store: ObservableObject {
     private var levelTimer: Timer?
     private var player: AVAudioPlayer?
     private var poppedFor = ""
+    // Hat Michael im Popup "Ja, aufnehmen" gedrueckt? (Marker-Datei "confirmed" im Aufnahme-Ordner)
+    @Published var callConfirmed = false
     private var tick = 0
 
     init(configPath: String = kConfigPath, showcase: String? = nil) {
@@ -195,7 +197,8 @@ final class Store: ObservableObject {
         ntfyUrl = ""
         lastNotes = [L("2026-07-03-1042-anruf-anna-website-relaunch.md", "2026-07-03-1042-call-anna-website-relaunch.md"),
                      L("2026-07-02-1731-anruf-stefan-catering-angebot.md", "2026-07-02-1731-call-stefan-catering-offer.md")]
-        if mode == "call" {
+        if mode == "call" || mode.hasPrefix("popup") {
+            callConfirmed = mode != "popup"  // "popup" = die Ja/Nein-Frage, sonst bestaetigt
             currentCall = CurrentCall(dir: "/tmp/callnotes-demo", appName: "WhatsApp",
                                       start: Date().addingTimeInterval(-222))
             callElapsed = "3:42"
@@ -326,7 +329,7 @@ final class Store: ObservableObject {
         pollPendings()
         pollProcessing()
         tick += 1
-        if tick % 5 == 0 { refreshDaemon(); refreshNotes() }
+        if tick % 15 == 0 { refreshDaemon(); refreshNotes() }  // alle 30 s: startet launchctl, liest Notizen
     }
 
     private func pollMicActive() {
@@ -405,6 +408,8 @@ final class Store: ObservableObject {
             if poppedFor != dir {
                 poppedFor = dir
                 participantFields = [""]
+                // App neu gestartet waehrend eines bestaetigten Anrufs: nicht nochmal fragen
+                callConfirmed = FileManager.default.fileExists(atPath: dir + "/confirmed")
                 CallPopupPanel.shared.show(store: self)
             }
         }
@@ -436,22 +441,27 @@ final class Store: ObservableObject {
     private func pollProcessing() {
         let f = baseDir + "/state/processing.json"
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: f) else {
-            processingPhase = nil
+            setProcessingPhase(nil)
             return
         }
         // Leiche nach Absturz/Kill: jede echte Phase erneuert die Datei deutlich schneller
         if let mod = attrs[.modificationDate] as? Date, Date().timeIntervalSince(mod) > 3600 {
             try? FileManager.default.removeItem(atPath: f)
-            processingPhase = nil
+            setProcessingPhase(nil)
             return
         }
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: f)),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            processingPhase = nil
+            setProcessingPhase(nil)
             return
         }
-        processingPhase = (obj["phase"] as? String).map(appText.phase)
+        setProcessingPhase((obj["phase"] as? String).map(appText.phase))
     }
+
+    // @Published meldet JEDE Zuweisung als Aenderung, auch mit gleichem Wert -> das ganze
+    // Panel (inkl. aller Sprecher-Zuordnungen) wurde alle 2 s neu gebaut. Nur echte
+    // Aenderungen durchlassen.
+    private func setProcessingPhase(_ v: String?) { if processingPhase != v { processingPhase = v } }
 
     private func pollPendings() {
         let dir = baseDir + "/state/pending"
@@ -488,6 +498,15 @@ final class Store: ObservableObject {
     func key(_ p: PendingCall, _ s: PendingSpeaker) -> String { p.path + "|" + s.label }
 
     // MARK: Aktionen
+
+    // "Ja, aufnehmen": Marker setzen, Popup zeigt danach die (optionalen) Namensfelder.
+    func confirmRecording() {
+        guard let call = currentCall else { return }
+        FileManager.default.createFile(atPath: call.dir + "/confirmed", contents: nil)
+        callConfirmed = true
+        status = L("Wird aufgenommen — nach dem Auflegen läuft die Verarbeitung von selbst.",
+                   "Recording — processing starts by itself after you hang up.")
+    }
 
     // "Nicht aufnehmen": Marker-Datei setzen — der Daemon stoppt, loescht alles
     // und laesst diesen Anruf in Ruhe.
@@ -551,14 +570,15 @@ final class Store: ObservableObject {
 
     func refreshDaemon() {
         let (code, _) = run(["/bin/launchctl", "print", "gui/\(getuid())/at.dasgeht.callwatch"])
-        daemonRunning = code == 0
+        if daemonRunning != (code == 0) { daemonRunning = code == 0 }
     }
 
     func refreshNotes() {
         let dir = untilde(notesDir)
         let files = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [])
             .filter { $0.hasSuffix(".md") && $0 != "anrufe-moc.md" }.sorted().suffix(4)
-        lastNotes = Array(files.reversed())
+        let newest = Array(files.reversed())
+        if lastNotes != newest { lastNotes = newest }
         var titles: [String: String] = [:]
         for name in lastNotes {
             var app: String?
@@ -574,13 +594,14 @@ final class Store: ObservableObject {
         if recentCallTitles != titles { recentCallTitles = titles }
         let failed = ((try? FileManager.default.contentsOfDirectory(atPath: baseDir + "/failed")) ?? [])
             .filter { !$0.hasPrefix(".") }
-        failedCount = failed.count
+        if failedCount != failed.count { failedCount = failed.count }
         // Grund der neuesten fehlgeschlagenen Verarbeitung (z. B. „Whisper-Modell fehlt")
         // sichtbar machen — sonst weiss niemand, WARUM nichts rauskam.
         if let newest = failed.sorted().last,
            let r = try? String(contentsOfFile: baseDir + "/failed/" + newest + "/fail-reason.txt", encoding: .utf8) {
-            failedReason = appText.failureReason(r)
-        } else {
+            let reason = appText.failureReason(r)
+            if failedReason != reason { failedReason = reason }
+        } else if failedReason != nil {
             failedReason = nil
         }
     }
@@ -1140,6 +1161,32 @@ struct WaveRow: View {
     }
 }
 
+// Die Frage beim Anrufbeginn: Ja = aufnehmen, Nein = alles verwerfen.
+struct RecordQuestionView: View {
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button { store.abortRecording() } label: {
+                    Text(L("Nein", "No")).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered).controlSize(.large)
+                .keyboardShortcut(.cancelAction)
+                Button { store.confirmRecording() } label: {
+                    Text(L("Ja, aufnehmen", "Yes, record")).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent).tint(.indigo).controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+            }
+            Text(L("Nach dem Auflegen läuft die Verarbeitung von selbst.",
+                   "Processing starts by itself after you hang up."))
+                .font(.caption).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 struct ParticipantFieldsView: View {
     @EnvironmentObject var store: Store
     @FocusState private var focusedIndex: Int?
@@ -1205,12 +1252,20 @@ struct CallPopupView: View {
                         .font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
                 }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(L("Anruf erkannt", "Call detected")).fontWeight(.semibold)
-                    Text(L("via \(store.currentCall?.appName ?? "?") — wer ist dran?", "via \(store.currentCall?.appName ?? "?") — who's on the line?"))
+                    Text(store.callConfirmed ? L("Wird aufgenommen", "Recording")
+                                             : L("Anruf erkannt — aufnehmen?", "Call detected — record it?"))
+                        .fontWeight(.semibold)
+                    Text(store.callConfirmed
+                         ? L("via \(store.currentCall?.appName ?? "?") — wer ist dran? (optional)", "via \(store.currentCall?.appName ?? "?") — who's on the line? (optional)")
+                         : L("via \(store.currentCall?.appName ?? "?")", "via \(store.currentCall?.appName ?? "?")"))
                         .font(.caption).foregroundColor(.secondary)
                 }
             }
-            ParticipantFieldsView()
+            if store.callConfirmed {
+                ParticipantFieldsView()
+            } else {
+                RecordQuestionView()
+            }
         }
         .padding(14)
         .frame(width: 340)
@@ -1766,7 +1821,13 @@ final class ShowcaseWindow {
 
     static func show(store: Store, mode: String) {
         NSApp.appearance = NSAppearance(named: .darkAqua) // Screenshots immer im Dark Mode
-        let root = MenuPanelView(startWithSettings: mode == "settings", unlimited: true)
+        let root = Group {
+            if mode.hasPrefix("popup") {
+                CallPopupView()  // Anruf-Popup allein (popup = Frage, popup-ja = Namensfelder)
+            } else {
+                MenuPanelView(startWithSettings: mode == "settings", unlimited: true)
+            }
+        }
             .environmentObject(store).environment(\.locale, appLocale)
             .background(Color(nsColor: .windowBackgroundColor))
         let hc = NSHostingController(rootView: root)

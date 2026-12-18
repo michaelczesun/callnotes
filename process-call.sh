@@ -7,11 +7,12 @@
 set -uo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin"
 
-# Im Hintergrund-Modus rechnen (QoS "utility"): Transkription und Sprecher-Erkennung
-# weichen aktiver Arbeit am Mac aus, statt ihn minutenlang zu blockieren.
+# Im Hintergrund rechnen: taskpolicy -b (CPU und Platte gedrosselt, PRIO_DARWIN_BG) +
+# nice. Transkription und Sprecher-Erkennung weichen jeder Arbeit am Mac aus, statt ihn
+# minutenlang zaeh zu machen. (Bis 1.6.0 nur QoS "utility": auf 8-GB-Macs zu spuerbar.)
 if [ -z "${CALLNOTES_QOS:-}" ] && command -v taskpolicy >/dev/null 2>&1; then
   export CALLNOTES_QOS=1
-  exec taskpolicy -c utility /bin/bash "$0" "$@"
+  exec taskpolicy -b nice -n 10 /bin/bash "$0" "$@"
 fi
 
 REC="${1:?Nutzung: process-call.sh <aufnahme-verzeichnis>}"
@@ -115,6 +116,19 @@ phase() {
   printf '{"stamp": "%s", "phase": "%s"}\n' "${STAMP:-}" "$1" > "$STATE_DIR/processing.json" 2>/dev/null || true
 }
 phase_done() { rm -f "$STATE_DIR/processing.json"; }
+
+# Stereo-m4a ins Archiv (L = selbst, R = Gegenseite); $1 = Zieldatei
+archive_m4a() {
+  mkdir -p "$(dirname "$1")"
+  if [ -s "$REC/mic.caf" ] && [ -s "$REC/system.caf" ]; then
+    ffmpeg -hide_banner -loglevel error -y -i "$REC/mic.caf" -i "$REC/system.caf" \
+      -filter_complex "[0:a]aresample=48000,pan=mono|c0=c0[l];[1:a]aresample=48000,pan=mono|c0=c0[r];[l][r]join=inputs=2:channel_layout=stereo[a]" \
+      -map "[a]" -c:a aac -b:a 96k "$1" 2>/dev/null
+  else
+    local src="$REC/mic.caf"; [ -s "$REC/system.caf" ] && src="$REC/system.caf"
+    ffmpeg -hide_banner -loglevel error -y -i "$src" -ar 48000 -c:a aac -b:a 96k "$1" 2>/dev/null
+  fi
+}
 
 fail() {
   say "FEHLER: $1"
@@ -221,6 +235,14 @@ PY
   [ -s "$REC/$2.json" ]
 }
 
+# Speicher kritisch (Mac lagert schon massiv aus)? Dann nicht noch ~1 GB fuer das
+# Sprachmodell dazuholen, sondern warten (max. 20 Min., danach trotzdem).
+WAITED=0
+while [ "$(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null || echo 1)" -ge 4 ] && [ $WAITED -lt 40 ]; do
+  [ $WAITED -eq 0 ] && say "Speicher knapp — Verarbeitung wartet, bis der Mac wieder Luft hat …"
+  sleep 30; WAITED=$((WAITED + 1))
+done
+
 phase "$T_PH_TRANS"
 say "Transkribiere ($TRANSCRIBER, $LANG_CFG) …"
 transcribe mic.caf mic ""; MIC_OK=$?
@@ -251,6 +273,32 @@ fi
 [ -s "$DIALOG" ] || fail "$T_FAIL_MERGE"
 WORDS=$(wc -w < "$DIALOG" | tr -d ' ')
 say "Transkript: $WORDS Woerter"
+
+# Kein einziges gesprochenes Wort auf beiden Spuren (z. B. ein Browser-Tab hielt nur das
+# Mikro offen): keine Notiz, kein Apple-Notes-Eintrag, kein Push. Das Audio kommt trotzdem
+# ins Archiv, damit nichts verloren geht. (dialog.md zaehlt Zeitstempel und Namen mit.)
+SPOKEN=$(python3 -c "
+import json, re, sys
+n = 0
+for f in sys.argv[1:]:
+    try:
+        n += sum(len(re.findall(r'\w+', s.get('text', ''))) for s in json.load(open(f)).get('transcription', []))
+    except (OSError, ValueError):
+        pass
+print(n)
+" "$REC/mic.json" "$REC/system.json" 2>/dev/null || echo 1)
+if [ "${SPOKEN:-1}" -eq 0 ]; then
+  ARCHIV="$AUDIO_DIR/${STAMP}_${APP}.m4a"
+  archive_m4a "$ARCHIV"
+  if [ -s "$ARCHIV" ]; then
+    rm -rf "$REC"
+    say "Keine Sprache erkannt — keine Notiz, Audio im Archiv: $ARCHIV"
+  else
+    say "Keine Sprache erkannt — keine Notiz (m4a fehlgeschlagen, Rohaufnahme bleibt in $REC)"
+  fi
+  phase_done
+  exit 0
+fi
 
 # Teilnehmer-Namen, die waehrend des Calls im Popup eingetragen wurden
 PARTICIPANTS=""
@@ -532,16 +580,8 @@ say "Notiz: $NOTE"
 
 phase "$T_PH_STORE"
 # --- Audio-Archiv (Stereo-m4a: L=selbst, R=Gegenseite), Rohdaten weg ---------------
-mkdir -p "$AUDIO_DIR"
 M4A="$AUDIO_DIR/$M4A_NAME"
-if [ -s "$REC/mic.caf" ] && [ -s "$REC/system.caf" ]; then
-  ffmpeg -hide_banner -loglevel error -y -i "$REC/mic.caf" -i "$REC/system.caf" \
-    -filter_complex "[0:a]aresample=48000,pan=mono|c0=c0[l];[1:a]aresample=48000,pan=mono|c0=c0[r];[l][r]join=inputs=2:channel_layout=stereo[a]" \
-    -map "[a]" -c:a aac -b:a 96k "$M4A" 2>/dev/null
-else
-  SRC="$REC/mic.caf"; [ -s "$REC/system.caf" ] && SRC="$REC/system.caf"
-  ffmpeg -hide_banner -loglevel error -y -i "$SRC" -ar 48000 -c:a aac -b:a 96k "$M4A" 2>/dev/null
-fi
+archive_m4a "$M4A"
 
 # --- Mehrere Sprecher: Hoer-Schnipsel je Stimme + Zuordnungs-Auftrag fuer die UI ---
 if [ "$N_SPEAKERS" -gt 1 ] && [ -s "$DIA_JSON" ] && [ -s "$REC/system.caf" ]; then

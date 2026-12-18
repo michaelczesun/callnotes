@@ -11,6 +11,9 @@ enum AppLanguage {
 
 struct AppText {
     let language: String
+    // Einmal kompilieren: diese Muster laufen bei jedem Neuzeichnen des Panels.
+    static let speakerPattern = try? NSRegularExpression(pattern: #"^(?:Sprecher|Speaker) (\d+)$"#)
+    static let callFilePattern = try? NSRegularExpression(pattern: #"^(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})-(?:anruf|call)-.+\.md$"#)
     var isGerman: Bool { language == "de" }
     func text(_ de: String, _ en: String) -> String { isGerman ? de : en }
 
@@ -26,8 +29,7 @@ struct AppText {
     }
 
     func speaker(_ raw: String) -> String {
-        let pattern = #"^(?:Sprecher|Speaker) (\d+)$"#
-        if let match = try? NSRegularExpression(pattern: pattern).firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+        if let match = AppText.speakerPattern?.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
            let range = Range(match.range(at: 1), in: raw) {
             return text("Sprecher", "Speaker") + " " + raw[range]
         }
@@ -56,8 +58,7 @@ struct AppText {
     }
 
     func recentCall(_ filename: String, appName: String?) -> String {
-        let pattern = #"^(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})-(?:anruf|call)-.+\.md$"#
-        guard let match = try? NSRegularExpression(pattern: pattern).firstMatch(in: filename, range: NSRange(filename.startIndex..., in: filename)),
+        guard let match = AppText.callFilePattern?.firstMatch(in: filename, range: NSRange(filename.startIndex..., in: filename)),
               let date = Range(match.range(at: 1), in: filename),
               let hour = Range(match.range(at: 2), in: filename),
               let minute = Range(match.range(at: 3), in: filename) else { return filename }

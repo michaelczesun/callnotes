@@ -4,6 +4,26 @@ All notable changes to CallNotes (macOS). Newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com); full notes per
 version are on the [Releases page](https://github.com/michaelczesun/callnotes/releases).
 
+## 1.7.0 — 2026-12-18
+### Added
+- **Asks before recording.** When a call starts, the popup asks "Call detected — record
+  it?" with **Yes** and **No**. *No* throws the recording away right away; *Yes* (or
+  just closing the popup) keeps it, and processing runs by itself after you hang up.
+  Names of participants are asked only after *Yes*, and stay optional.
+### Fixed
+- **No more empty notes.** A recording in which not a single word was recognised on
+  either track (e.g. a browser tab holding the microphone) no longer creates a note,
+  an Apple Notes entry or a push. The audio still goes to the archive.
+- **Menu bar app no longer lags.** It re-published its processing state every 2 s
+  even when nothing changed, which rebuilt the whole panel including every pending
+  speaker assignment, and it started `launchctl` every 10 s. Idle CPU went from
+  10-15 % spikes every few seconds to ~0 %, memory from ~47 MB to ~20 MB.
+### Changed
+- Processing after a call runs at background priority (`taskpolicy -b` + `nice 10`
+  instead of QoS utility), so CPU and disk stay free for whatever you are doing.
+- If macOS reports critical memory pressure, processing waits until there is room
+  again (up to 20 min) instead of loading the ~1 GB speech model on top.
+
 ## 1.6.0 — 2026-12-18
 ### Fixed
 - **No more endless recordings of an open but silent microphone.** A browser tab that
