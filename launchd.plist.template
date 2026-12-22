@@ -22,8 +22,8 @@
 	<key>LimitLoadToSessionType</key>
 	<string>Aqua</string>
 	<key>StandardOutPath</key>
-	<string>__HOME__/CallNotes/log/callwatch.log</string>
+	<string>__HOME__/Library/Logs/CallNotes/callwatch.log</string>
 	<key>StandardErrorPath</key>
-	<string>__HOME__/CallNotes/log/callwatch.log</string>
+	<string>__HOME__/Library/Logs/CallNotes/callwatch.log</string>
 </dict>
 </plist>

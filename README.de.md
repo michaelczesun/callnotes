@@ -68,9 +68,11 @@ Eine fertige Markdown-Notiz, etwa eine Minute später:
 
 Alles sitzt in der Menüleiste (Telefon-Symbol):
 
+- **Fragt, bevor etwas bleibt**: sobald beide Seiten reden, fragt ein Popup, ob aufgenommen
+  werden soll. Der Anfang ist dann schon dabei; bei *Nein*, oder wenn es nie nach einem
+  Gespräch klingt (Sprachnachricht, Test, vergessener Tab), wird nichts gespeichert
 - **Live-Ansicht im Anruf** — zwei animierte Pegel-Spuren (du + Gegenseite),
-  Anruf-Timer, und ein Popup zum Eintragen der Teilnehmer-Namen, solange du sie
-  noch im Kopf hast
+  Anruf-Timer, und Felder für die Teilnehmer-Namen, solange du sie noch im Kopf hast
 - **Verarbeitungs-Status** nach dem Auflegen (Transkription → Sprecher-Erkennung → KI)
 - **Sprecher-Zuordnung** bei Konferenzen: Hör-Schnipsel je erkannter Stimme abspielen,
   Name im Dropdown wählen (die KI schlägt Namen vor, die im Gespräch fielen)
@@ -202,7 +204,7 @@ bash callnotes-sync.sh      # Notizen + Audio auf die externe Platte spiegeln
   „Bildschirm- & Systemaudioaufnahme":** Alles gut — auf neueren macOS-Versionen
   erscheinen Tap-Apps stattdessen unter **„Nur Systemaudio-Aufnahme"** oder
   trotz erteilter Freigabe gar nicht in den Listen. Die Wahrheit steht im
-  Daemon-Log: `grep "Self-Test" ~/CallNotes/log/callwatch.log` —
+  Daemon-Log: `grep "Self-Test" ~/Library/Logs/CallNotes/callwatch.log` —
   „Systemaudio-Tap ok" heißt: Aufnahme funktioniert.
 - **Der Systemaudio-Dialog erscheint nie (Mikrofon-Dialog kommt) — und andere
   Tap-Tools scheitern auf deinem Mac genauso:** Das ist ein Problem der
@@ -213,14 +215,14 @@ bash callnotes-sync.sh      # Notizen + Audio auf die externe Platte spiegeln
   Berechtigungs-Datenbank helfen:
   `tccutil reset ScreenCapture at.dasgeht.calltap`, danach erneut über den
   Wizard-Button anfordern. Das Daemon-Log nennt den genauen Fehlercode:
-  `grep "Tap verweigert" ~/CallNotes/log/callwatch.log`.
+  `grep "Tap verweigert" ~/Library/Logs/CallNotes/callwatch.log`.
 - **System-Spur ist stumm (-91 dB):** Die Tap-API liefert bei fehlender
   Systemaudio-Freigabe *Stille statt eines Fehlers*. Prüfen: Systemeinstellungen →
   Datenschutz & Sicherheit → Bildschirm- & Systemaudioaufnahme → calltap.
 - **Nie ein Freigabe-Dialog erschienen:** calltap muss als App-Bundle über launchd
   laufen (ein nacktes CLI-Binary hat keine Prompt-Identität). `./install.sh` macht
   das richtig.
-- **Aufnahme startet nicht:** `tail -f ~/CallNotes/log/callwatch.log` — steht dort
+- **Aufnahme startet nicht:** `tail -f ~/Library/Logs/CallNotes/callwatch.log` — steht dort
   „Mikro aktiv bei nicht gelisteter App", die genannte Bundle-ID in `apps` ergänzen.
 - **Gegenseite fehlt bei Electron-Apps** (WhatsApp/Discord/Teams): Der Ton läuft
   oft in einem Helper-Prozess; `tapScope: "app"` erfasst die ganze App-Familie.
@@ -276,9 +278,9 @@ lokal; heruntergeladen werden nur die Whisper- und Diarisierungs-Modelle.
 <summary><b>Ich habe Teams/WhatsApp geöffnet und nichts ist passiert?</b></summary>
 <br>
 
-Das ist so gedacht: Popup und Aufnahme starten, wenn ein Anruf <b>wirklich
-läuft</b> (die App dein Mikrofon nutzt) — nicht schon beim Öffnen der App. Ruf
-jemanden an und beobachte das Menüleisten-Symbol. Außerdem: CallNotes ist eine
+Das ist so gedacht: das Popup kommt, sobald <b>beide Seiten zu hören waren</b>, meist
+innerhalb der ersten Minute, nicht schon beim Öffnen der App. Der Anfang ist trotzdem in
+der Aufnahme. Wartest du allein in einem Meeting, fragt es, sobald jemand dazukommt. Außerdem: CallNotes ist eine
 <b>Menüleisten-App</b> (Telefon-Symbol oben rechts) — seit 1.2.1 öffnet ein
 Doppelklick im Finder das Panel als Fenster, und das Panel zeigt dir, ob der
 Aufnahme-Dienst läuft (grüner Punkt).

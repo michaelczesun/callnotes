@@ -57,12 +57,21 @@ transcriber, ~700 MB):
 - launchd: `bootout` needs ~2 s before `bootstrap` or you get
   "Bootstrap failed: 5" / "Input/output error" — install.sh already retries.
 
+- `CallDetection.swift` decides when an open mic is a call. The thresholds come from 68
+  real recordings; a stricter rule missed 7 real calls (quiet microphones). Measure on
+  recordings before touching them, and remember: a missed call is worse than a popup.
+- Taps deliver NO buffers while an app has its audio output off (Discord during pauses).
+  `Timeline.missingFrames` fills those gaps by host time; without it tracks drift apart.
+- Never test with a real microphone: scripted browsers are ignored by design
+  (`Automation`), the recorder loop has a simulation (`tests/WatchLoopTests.swift`).
+
 ## Build & test
 
 ```
 bash build.sh            # builds calltap.app (~/Applications) + CallNotes.app (/Applications)
 ./install.sh             # full setup incl. launchd daemon + menu bar app
 calltap procs --watch    # live audio-process view (MIC = mic in use)
+bash tests/run-call-detection.sh   # detection, recorder loop (simulated), processing
 bash process-call.sh <rec-dir>   # re-run pipeline on a recording/failed dir
 ```
 

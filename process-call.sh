@@ -117,17 +117,33 @@ phase() {
 }
 phase_done() { rm -f "$STATE_DIR/processing.json"; }
 
-# Stereo-m4a ins Archiv (L = selbst, R = Gegenseite); $1 = Zieldatei
+seconds() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$1" 2>/dev/null | cut -d. -f1 | grep -E '^[0-9]+$' || echo 0; }
+
+# Stereo-m4a ins Archiv (L = selbst, R = Gegenseite); $1 = Zieldatei. Die kuerzere Spur wird
+# mit Stille aufgefuellt (join endet sonst mit ihr, der Rest waere weg). Erfolg nur, wenn die
+# Datei vollstaendig ist: danach werden die Rohdaten geloescht.
 archive_m4a() {
-  mkdir -p "$(dirname "$1")"
-  if [ -s "$REC/mic.caf" ] && [ -s "$REC/system.caf" ]; then
-    ffmpeg -hide_banner -loglevel error -y -i "$REC/mic.caf" -i "$REC/system.caf" \
-      -filter_complex "[0:a]aresample=48000,pan=mono|c0=c0[l];[1:a]aresample=48000,pan=mono|c0=c0[r];[l][r]join=inputs=2:channel_layout=stereo[a]" \
-      -map "[a]" -c:a aac -b:a 96k "$1" 2>/dev/null
+  local a="$REC/mic.caf" b="$REC/system.caf" part="$1.part.m4a" da=0 db=0 want got rc
+  mkdir -p "$(dirname "$1")" || return 1
+  [ -s "$a" ] && da=$(seconds "$a")
+  [ -s "$b" ] && db=$(seconds "$b")
+  want=$(( da > db ? da : db ))
+  [ "$CALL_SEC" -gt 0 ] && [ "$CALL_SEC" -lt "$want" ] && want=$CALL_SEC
+  [ "$want" -gt 0 ] || return 1
+  if [ "$da" -gt 0 ] && [ "$db" -gt 0 ]; then
+    ffmpeg -hide_banner -loglevel error -y -i "$a" -i "$b" \
+      -filter_complex "[0:a]aresample=48000,pan=mono|c0=c0,apad[l];[1:a]aresample=48000,pan=mono|c0=c0,apad[r];[l][r]join=inputs=2:channel_layout=stereo[a]" \
+      -map "[a]" -t "$want" -c:a aac -b:a 96k "$part" 2>/dev/null
   else
-    local src="$REC/mic.caf"; [ -s "$REC/system.caf" ] && src="$REC/system.caf"
-    ffmpeg -hide_banner -loglevel error -y -i "$src" -ar 48000 -c:a aac -b:a 96k "$1" 2>/dev/null
+    [ "$da" -gt 0 ] || a="$b"
+    ffmpeg -hide_banner -loglevel error -y -i "$a" -t "$want" -ar 48000 -c:a aac -b:a 96k "$part" 2>/dev/null
   fi
+  rc=$?
+  got=$(seconds "$part")
+  if [ $rc -eq 0 ] && [ "$got" -ge $(( want - 2 )) ] && mv -f "$part" "$1"; then return 0; fi
+  say "  Audio-Archiv unvollstaendig (${got}s von ${want}s, Code $rc)"
+  rm -f "$part"
+  return 1
 }
 
 fail() {
@@ -138,38 +154,35 @@ fail() {
   [ -d "$REC" ] && printf '%s\n' "$1" > "$REC/fail-reason.txt" 2>/dev/null
   case "$REC" in "$BASE/failed/"*) : ;; *) [ -d "$REC" ] && mv "$REC" "$BASE/failed/" 2>/dev/null ;; esac
   notify_ui failed "$1" "$BASE/failed/$(basename "$REC")"
-  rm -rf "${LOCK:-}" 2>/dev/null
   exit 1
 }
 
-[ -d "$REC" ] || { say "FEHLER: Verzeichnis fehlt: $REC"; exit 1; }
+if [ ! -d "$REC" ]; then
+  # Nach dem Warten an der Sperre: ein anderer Lauf hat dieselbe Aufnahme schon verarbeitet.
+  [ -n "${CALLNOTES_LOCKED:-}" ] && { say "Schon erledigt: $(basename "$REC")"; exit 0; }
+  say "FEHLER: Verzeichnis fehlt: $REC"; exit 1
+fi
 if [ "$TRANSCRIBER" = "local" ]; then
   [ -n "$MODEL" ] && [ -f "$MODEL" ] || fail "$(python3 "$SCRIPT_DIR/callnotes-ui.py" --language "$UI_LANGUAGE" failure model "$MODEL")"
 fi
 
-# Lock: nur eine Verarbeitung gleichzeitig (whisper + claude sind RAM-/CPU-hungrig).
-# PID-basiert: lebt der Halter noch, wird beliebig lange gewartet (lange Calls!);
-# nur ein toter Halter (Absturz/Kill) wird uebernommen.
-LOCK="$BASE/.process.lock"
-until mkdir "$LOCK" 2>/dev/null; do
-  HOLDER=$(cat "$LOCK/pid" 2>/dev/null || echo "")
-  if [ -z "$HOLDER" ] || ! kill -0 "$HOLDER" 2>/dev/null; then
-    say "Lock-Halter (${HOLDER:-unbekannt}) lebt nicht mehr — uebernehme"
-    rm -rf "$LOCK"
-  fi
-  sleep 10
-done
-echo $$ > "$LOCK/pid"
-trap 'rm -rf "$LOCK" 2>/dev/null' EXIT
-
+# Nur eine Verarbeitung gleichzeitig (Sprachmodell braucht ~1 GB). Echte Dateisperre: der
+# Kernel gibt sie auch nach Absturz oder Neustart frei. Der fruehere Ordner mit PID-Datei
+# konnte ewig haengen (PID neu vergeben) oder doppelt laufen (PID noch nicht geschrieben).
+if [ -z "${CALLNOTES_LOCKED:-}" ]; then
+  export CALLNOTES_LOCKED=1
+  exec /usr/bin/lockf -k "$BASE/.process.lockfile" /bin/bash "$0" "$@"
+fi
 say "Verarbeite $REC"
 
 # --- Meta lesen ---------------------------------------------------------------
 META="$REC/meta.json"
 APP="unbekannt"; DUR=0
+CALL_SEC=0  # > 0: hier war das Gespraech zu Ende, danach nur Nachlauf des Recorders
 if [ -f "$META" ]; then
   APP=$(python3 -c "import json;print(json.load(open('$META')).get('appName','unbekannt'))" 2>/dev/null || echo unbekannt)
-  DUR=$(python3 -c "import json;print(json.load(open('$META')).get('durationSec',0))" 2>/dev/null || echo 0)
+  DUR=$(python3 -c "import json;print(int(json.load(open('$META')).get('durationSec',0)))" 2>/dev/null || echo 0)
+  CALL_SEC=$(python3 -c "import json;print(int(json.load(open('$META')).get('callSec',0)))" 2>/dev/null || echo 0)
 fi
 # yyyy-MM-dd_HHmmss (neue Aufnahmen) bzw. yyyy-MM-dd_HHmm (alte) — beides matchen
 STAMP="$(basename "$REC" | grep -oE '^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{4,6}' || basename "$REC" | cut -c1-15)"
@@ -179,12 +192,26 @@ TIME_PART="${STAMP:11:4}"
 [ ${#TIME_PART} -eq 4 ] || TIME_PART=$(date +%H%M)
 TIME_NICE="${TIME_PART:0:2}:${TIME_PART:2:2}"
 DUR_MIN=$(( (DUR + 59) / 60 ))
+TRIM=""; [ "$CALL_SEC" -gt 0 ] && TRIM="-t $CALL_SEC"
+
+# Notiz steht schon, nur das Audio kam beim letzten Mal nicht ins Archiv (z. B. Platte nicht
+# angesteckt)? Dann bloss das nachholen, keine zweite Notiz.
+if [ -s "$REC/note.txt" ]; then
+  if archive_m4a "$AUDIO_DIR/${STAMP}_${APP}.m4a"; then
+    rm -rf "$REC"
+    say "FERTIG: Audio nachtraeglich archiviert"
+    phase_done
+    exit 0
+  fi
+  fail "$T_FAIL_ARCHIVE"
+fi
 
 # --- Spuren -> 16kHz-WAV -> Whisper-JSON ---------------------------------------
 transcribe() { # $1=caf $2=outbase(label) $3=wav behalten (optional "keep")
   local caf="$REC/$1" wav="$REC/$2.16k.wav"
   [ -s "$caf" ] || { say "  Spur $1 fehlt/leer — uebersprungen"; return 1; }
-  ffmpeg -hide_banner -loglevel error -y -i "$caf" -ar 16000 -ac 1 -c:a pcm_s16le "$wav" || return 1
+  # shellcheck disable=SC2086 -- TRIM ist absichtlich ungequotet ("" oder "-t N")
+  ffmpeg -hide_banner -loglevel error -y -i "$caf" $TRIM -ar 16000 -ac 1 -c:a pcm_s16le "$wav" || return 1
   # Praktisch stumme Spur nicht transkribieren (Whisper halluziniert sonst)
   local vol
   vol=$(ffmpeg -i "$wav" -af volumedetect -f null - 2>&1 | grep -o 'max_volume: [-0-9.]*' | grep -o '[-0-9.]*' || echo -99)
@@ -274,9 +301,11 @@ fi
 WORDS=$(wc -w < "$DIALOG" | tr -d ' ')
 say "Transkript: $WORDS Woerter"
 
-# Kein einziges gesprochenes Wort auf beiden Spuren (z. B. ein Browser-Tab hielt nur das
-# Mikro offen): keine Notiz, kein Apple-Notes-Eintrag, kein Push. Das Audio kommt trotzdem
-# ins Archiv, damit nichts verloren geht. (dialog.md zaehlt Zeitstempel und Namen mit.)
+# (Fast) nichts gesprochen, z. B. ein Test oder ein Tab, der nur das Mikro offen hielt:
+# keine Notiz, kein Apple-Notes-Eintrag, kein Push. Das Audio kommt trotzdem ins Archiv,
+# damit nichts verloren geht. Wer im Popup "Ja" gedrueckt hat, bekommt ab dem ersten Wort
+# eine Notiz. (dialog.md zaehlt Zeitstempel und Namen mit, deshalb hier die Woerter selbst.)
+MIN_WORDS=10; [ -f "$REC/confirmed" ] && MIN_WORDS=1
 SPOKEN=$(python3 -c "
 import json, re, sys
 n = 0
@@ -287,14 +316,13 @@ for f in sys.argv[1:]:
         pass
 print(n)
 " "$REC/mic.json" "$REC/system.json" 2>/dev/null || echo 1)
-if [ "${SPOKEN:-1}" -eq 0 ]; then
+if [ "${SPOKEN:-1}" -lt "$MIN_WORDS" ]; then
   ARCHIV="$AUDIO_DIR/${STAMP}_${APP}.m4a"
-  archive_m4a "$ARCHIV"
-  if [ -s "$ARCHIV" ]; then
+  if archive_m4a "$ARCHIV"; then
     rm -rf "$REC"
-    say "Keine Sprache erkannt — keine Notiz, Audio im Archiv: $ARCHIV"
+    say "Kaum Sprache ($SPOKEN Woerter) — keine Notiz, Audio im Archiv: $ARCHIV"
   else
-    say "Keine Sprache erkannt — keine Notiz (m4a fehlgeschlagen, Rohaufnahme bleibt in $REC)"
+    say "Kaum Sprache ($SPOKEN Woerter) — keine Notiz, Rohaufnahme bleibt in $REC"
   fi
   phase_done
   exit 0
@@ -310,28 +338,12 @@ fi
 SUMMARY="$REC/summary.md"
 
 # Jede OpenAI-kompatible Chat-API: OpenAI, Groq, OpenRouter, Ollama (lokal), …
+# Lange Gespraeche werden bei Bedarf in Teilen zusammengefasst (siehe summarize_api.py).
 summarize_openai() {
-  python3 - "$REC/prompt.txt" "$SUM_URL" "$SUM_MODEL" "$SUM_KEY" > "$SUMMARY" 2>>"$REC/summarizer.log" <<'PY'
-import json, sys, urllib.request
-prompt_file, base, model, key = sys.argv[1:5]
-prompt = open(prompt_file, encoding="utf-8").read()
-payload = {"model": model, "temperature": 0.2,
-           "messages": [{"role": "user", "content": prompt}]}
-# User-Agent noetig: manche API-Firewalls (z.B. Groq) blocken urllib-Default mit 403
-headers = {"Content-Type": "application/json", "User-Agent": "CallNotes"}
-if key:
-    headers["Authorization"] = f"Bearer {key}"
-req = urllib.request.Request(base + "/chat/completions",
-                             data=json.dumps(payload).encode(), headers=headers)
-resp = json.load(urllib.request.urlopen(req, timeout=180))
-text = (resp.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
-if not text:
-    sys.exit(1)
-# manche Modelle packen die Antwort in einen Codeblock
-if text.startswith("```"):
-    text = text.strip("`").lstrip("markdown").strip()
-print(text)
-PY
+  CALLNOTES_API_KEY="$SUM_KEY" python3 "$SCRIPT_DIR/summarize_api.py" "$REC/prompt.txt" "$SUM_URL" "$SUM_MODEL" \
+    > "$SUMMARY" 2>"$REC/summarizer.log" && return 0
+  say "  $SUM_MODEL: $(tail -1 "$REC/summarizer.log" 2>/dev/null | cut -c1-220)"
+  return 1
 }
 
 make_summary() {
@@ -440,7 +452,7 @@ PROMPT
   fi
 
   if [ "$SUMMARIZER" = "openai" ]; then
-    summarize_openai || { say "  KI-API nicht erreichbar ($SUM_URL) — Details in summarizer.log"; return 1; }
+    summarize_openai || return 1
   else
     ( "$CLAUDE_BIN" -p --model sonnet < "$REC/prompt.txt" > "$SUMMARY" 2>>"$REC/claude.log" ) &
     local pid=$! w=0
@@ -462,7 +474,7 @@ PROMPT
           notify_ui summary "$why_code" "$SUM_MODEL"
           return 0
         fi
-        say "  Fallback-KI ebenfalls nicht erreichbar — Details in summarizer.log"
+        say "  Fallback-KI hat auch keine Zusammenfassung geliefert"
       fi
       notify_ui summary "$why_code" ""
       return 1
@@ -490,6 +502,12 @@ if ! make_summary; then
       echo "_Automatic summary unavailable — transcript below._"
     } > "$SUMMARY"
   fi
+fi
+
+# Schreibt die KI etwas vor die Ueberschrift ("Das Transkript ist zu kurz ..."), wuerde das
+# sonst Titel, Dateiname und Push-Text.
+if grep -q '^# ' "$SUMMARY"; then
+  sed -n '/^# /,$p' "$SUMMARY" > "$SUMMARY.tmp" && mv "$SUMMARY.tmp" "$SUMMARY"
 fi
 
 # KI-Namensvorschlaege ("ZUORDNUNG:/MAPPING: Sprecher 1=Stefan; ...") extrahieren + aus Notiz strippen
@@ -534,6 +552,11 @@ M4A_NAME="${STAMP}_${APP}.m4a"
     echo "[[anrufe-moc]]"
   fi
 } > "$NOTE"
+# Platte voll oder Ordner weg? Dann NICHT weitermachen: am Ende werden die Rohdaten geloescht.
+if [ $? -ne 0 ] || ! grep -q "^$T_AUDIO_NOTE: " "$NOTE" 2>/dev/null; then
+  fail "$T_FAIL_NOTE"
+fi
+printf '%s\n' "$NOTE" > "$REC/note.txt"
 
 # MOC pflegen (anlegen falls fehlt, neuen Eintrag oben in die Liste)
 if [ "$MOC_ON" = "1" ]; then
@@ -581,7 +604,7 @@ say "Notiz: $NOTE"
 phase "$T_PH_STORE"
 # --- Audio-Archiv (Stereo-m4a: L=selbst, R=Gegenseite), Rohdaten weg ---------------
 M4A="$AUDIO_DIR/$M4A_NAME"
-archive_m4a "$M4A"
+archive_m4a "$M4A"; ARCHIVED=$?
 
 # --- Mehrere Sprecher: Hoer-Schnipsel je Stimme + Zuordnungs-Auftrag fuer die UI ---
 if [ "$N_SPEAKERS" -gt 1 ] && [ -s "$DIA_JSON" ] && [ -s "$REC/system.caf" ]; then
@@ -706,10 +729,14 @@ fi
 bash "$SCRIPT_DIR/callnotes-sync.sh" 2>&1 | while read -r l; do say "  $l"; done
 
 # --- Aufraeumen + Push ---------------------------------------------------------------
-if [ -s "$M4A" ]; then
+if [ $ARCHIVED -eq 0 ]; then
   rm -rf "$REC"
 else
-  say "m4a fehlgeschlagen — Rohaufnahme bleibt in $REC"
+  # Notiz ist da, nur das Audio nicht: sichtbar nach failed/, "Erneut versuchen" holt es nach.
+  mkdir -p "$BASE/failed"
+  printf '%s\n' "$T_FAIL_ARCHIVE" > "$REC/fail-reason.txt"
+  mv "$REC" "$BASE/failed/" 2>/dev/null
+  say "  $T_FAIL_ARCHIVE"
 fi
 
 notify_ui complete "$APP" "$DUR_MIN" "$N_SPEAKERS" "$TITLE"

@@ -1,4 +1,4 @@
-// calltap v1.4.0 — Telefonat-Recorder fuer macOS 14.2+ (Core-Audio Process Tap)
+// calltap v1.8.0 — Telefonat-Recorder fuer macOS 14.2+ (Core-Audio Process Tap)
 //
 // Nimmt bei Anrufen ZWEI getrennte Spuren auf:
 //   mic.caf    = Mikrofon (du)
@@ -113,9 +113,12 @@ final class SystemAudioRecorder {
     private var format: AVAudioFormat?
     private let queue = DispatchQueue(label: "at.dasgeht.calltap.sys")
     private var _frames: Int64 = 0
+    private var _filled: Int64 = 0
+    private var origin: UInt64 = 0
     private var _peak: Float = 0
     private var _bufPeaks: [Int: Float] = [:]
     var framesWritten: Int64 { queue.sync { _frames } }
+    var filledSeconds: Double { queue.sync { Double(_filled) / (format?.sampleRate ?? 48000) } }
     var peak: Float { queue.sync { _peak } }
     var bufPeaks: [Int: Float] { queue.sync { _bufPeaks } }
     var debug = false
@@ -126,7 +129,8 @@ final class SystemAudioRecorder {
     }
 
     // procs leer = globaler Tap (alles), sonst nur Mixdown dieser Prozesse
-    func start(processes procs: [AudioObjectID], outURL: URL) throws {
+    func start(processes procs: [AudioObjectID], outURL: URL, origin: UInt64 = mach_absolute_time()) throws {
+        self.origin = origin
         let desc: CATapDescription
         if procs.isEmpty {
             desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
@@ -204,8 +208,14 @@ final class SystemAudioRecorder {
         aggID = aid
 
         var pidOut: AudioDeviceIOProcID?
-        let perr = AudioDeviceCreateIOProcIDWithBlock(&pidOut, aggID, queue) { [weak self] _, inInputData, _, _, _ in
+        let perr = AudioDeviceCreateIOProcIDWithBlock(&pidOut, aggID, queue) { [weak self] _, inInputData, inInputTime, _, _ in
             guard let self, let fmt = self.format, let f = self.file else { return }
+            // Manche Apps (Discord) schalten ihre Tonausgabe in Sprechpausen ab, dann kommen
+            // hier keine Puffer. Ohne Auffuellen rutscht alles Folgende nach vorn (gemessen:
+            // 100 s in 34 Min.) und Antworten stehen im Transkript vor den Fragen.
+            let host = inInputTime.pointee.mFlags.contains(.hostTimeValid) ? inInputTime.pointee.mHostTime : mach_absolute_time()
+            let gap = Timeline.missingFrames(origin: self.origin, now: host, written: self._frames, rate: fmt.sampleRate)
+            if gap > 0 { let n = writeSilence(gap, to: f, format: fmt); self._frames += n; self._filled += n }
             // Das Aggregate kann neben dem Tap auch Input-Streams des Sub-Devices
             // fuehren (z.B. Interface-Eingaenge) — den Tap-Buffer gezielt waehlen:
             // Taps haengen hinter den Device-Streams, also letzter Buffer mit passender Kanalzahl.
@@ -269,8 +279,31 @@ final class SystemAudioRecorder {
             AudioHardwareDestroyProcessTap(tapID)
             tapID = AudioObjectID(kAudioObjectUnknown)
         }
-        queue.sync { file = nil } // flusht + schliesst Datei
+        queue.sync {
+            // Ende auffuellen, damit beide Spuren gleich lang sind
+            if let f = file, let fmt = format, origin > 0 {
+                let gap = Timeline.missingFrames(origin: origin, now: mach_absolute_time(), written: _frames, rate: fmt.sampleRate)
+                if gap > 0 { let n = writeSilence(gap, to: f, format: fmt); _frames += n; _filled += n }
+            }
+            file = nil // flusht + schliesst Datei
+        }
     }
+}
+
+/// Stille anhaengen; liefert die geschriebenen Frames.
+func writeSilence(_ frames: Int64, to file: AVAudioFile, format: AVAudioFormat) -> Int64 {
+    let chunk = AVAudioFrameCount(min(frames, Int64(format.sampleRate)))
+    guard chunk > 0, let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunk) else { return 0 }
+    for b in UnsafeMutableAudioBufferListPointer(buf.mutableAudioBufferList) {
+        if let d = b.mData { memset(d, 0, Int(b.mDataByteSize)) }
+    }
+    var done: Int64 = 0
+    while done < frames {
+        buf.frameLength = AVAudioFrameCount(min(Int64(chunk), frames - done))
+        do { try file.write(from: buf) } catch { break }
+        done += Int64(buf.frameLength)
+    }
+    return done
 }
 
 // MARK: - Mikrofon-Recorder (AVAudioEngine -> CAF)
@@ -280,8 +313,12 @@ final class MicRecorder {
     private var file: AVAudioFile?
     private let lock = NSLock()
     private var _frames: Int64 = 0
+    private var _filled: Int64 = 0
+    private var origin: UInt64 = 0
+    private var format: AVAudioFormat?
     private var _tickPeak: Float = 0
     var framesWritten: Int64 { lock.lock(); defer { lock.unlock() }; return _frames }
+    var filledSeconds: Double { lock.lock(); defer { lock.unlock() }; return Double(_filled) / (format?.sampleRate ?? 48000) }
     var levelAndReset: Float {
         lock.lock(); defer { lock.unlock() }
         let p = _tickPeak; _tickPeak = 0; return p
@@ -300,7 +337,7 @@ final class MicRecorder {
         }
     }
 
-    func start(outURL: URL) throws {
+    func start(outURL: URL, origin: UInt64 = mach_absolute_time()) throws {
         guard MicRecorder.ensurePermission() else {
             throw CalltapError("Keine Mikrofon-Freigabe. Systemeinstellungen > Datenschutz & Sicherheit > Mikrofon > calltap erlauben.")
         }
@@ -309,11 +346,14 @@ final class MicRecorder {
         guard fmt.sampleRate > 0 else { throw CalltapError("Kein Eingabegeraet gefunden") }
         let f = try AVAudioFile(forWriting: outURL, settings: fmt.settings,
                                 commonFormat: .pcmFormatFloat32, interleaved: fmt.isInterleaved)
-        lock.lock(); file = f; lock.unlock()
-        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] buf, _ in
+        lock.lock(); file = f; format = fmt; self.origin = origin; lock.unlock()
+        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { [weak self] buf, when in
             guard let self else { return }
             self.lock.lock()
             if let f = self.file {
+                let host = when.isHostTimeValid ? when.hostTime : mach_absolute_time()
+                let gap = Timeline.missingFrames(origin: self.origin, now: host, written: self._frames, rate: fmt.sampleRate)
+                if gap > 0 { let n = writeSilence(gap, to: f, format: fmt); self._frames += n; self._filled += n }
                 do { try f.write(from: buf); self._frames += Int64(buf.frameLength) } catch {}
                 if let ch = buf.floatChannelData {
                     for i in stride(from: 0, to: Int(buf.frameLength), by: 16) {
@@ -329,11 +369,36 @@ final class MicRecorder {
     }
 
     func stop() {
+        guard origin > 0 else { return } // nie gestartet
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        lock.lock(); file = nil; lock.unlock()
+        lock.lock()
+        if let f = file, let fmt = format, origin > 0 {
+            let gap = Timeline.missingFrames(origin: origin, now: mach_absolute_time(), written: _frames, rate: fmt.sampleRate)
+            if gap > 0 { let n = writeSilence(gap, to: f, format: fmt); _frames += n; _filled += n }
+        }
+        file = nil
+        lock.unlock()
     }
 }
+
+// MARK: - Mikro-Nutzer
+
+/// Prozesse, die gerade das Mikrofon offen haben.
+func micUsers() -> [(object: AudioObjectID, bundle: String, pid: pid_t)] {
+    #if CALLNOTES_TESTING
+    if let sim = Simulation.micUsers { return sim().map { (AudioObjectID($0.pid), $0.bundle, $0.pid) } }
+    #endif
+    return processObjects().filter(procIsRunningInput).map { ($0, procBundleID($0), procPID($0)) }
+}
+
+#if CALLNOTES_TESTING
+/// Tests ersetzen Apps und Pegel, nicht die Logik (tests/WatchLoopTests.swift).
+enum Simulation {
+    static var micUsers: (() -> [(bundle: String, pid: pid_t)])?
+    static var level: ((_ bundle: String) -> (mic: Float, sys: Float))?
+}
+#endif
 
 // MARK: - Aufnahme-Session (beide Spuren + meta.json)
 
@@ -360,25 +425,40 @@ final class RecordingSession {
     // soundThreshold). Damit stoppt der Watcher Aufnahmen, bei denen eine App das
     // Mikro offen haelt, aber niemand spricht (Browser-Tab haelt Mikro die ganze Nacht).
     var soundThreshold: Float = 0.00316 // -50 dBFS
-    // Versteckte Bereitschafts-Aufnahme: laeuft nach einem Stille-Stopp still mit,
-    // bis wieder Ton kommt (dann wird sie zur echten Aufnahme, nichts geht verloren).
-    var hidden = false
+    // Verdeckt: laeuft mit, ist aber noch nicht als Anruf gemeldet (kein Popup). Wird zur
+    // echten Aufnahme, sobald es nach einem Gespraech klingt; der Anfang ist dann dabei.
+    var hidden = true
+    private var _evidence = CallEvidence()
+    var evidence: CallEvidence { soundLock.lock(); defer { soundLock.unlock() }; return _evidence }
     private let soundLock = NSLock()
     private var _lastSound = Date()
-    private var _heardSound = false
     var lastSound: Date { soundLock.lock(); defer { soundLock.unlock() }; return _lastSound }
-    var heardSound: Bool { soundLock.lock(); defer { soundLock.unlock() }; return _heardSound }
 
     func start(tapProcesses: [AudioObjectID]) throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try sys.start(processes: tapProcesses, outURL: dir.appendingPathComponent("system.caf"))
+        writeSessionFile()
+        #if CALLNOTES_TESTING
+        if Simulation.level != nil { startLevels(); return }
+        #endif
+        let origin = mach_absolute_time() // gemeinsamer Nullpunkt beider Spuren
+        try sys.start(processes: tapProcesses, outURL: dir.appendingPathComponent("system.caf"), origin: origin)
         do {
-            try mic.start(outURL: dir.appendingPathComponent("mic.caf"))
+            try mic.start(outURL: dir.appendingPathComponent("mic.caf"), origin: origin)
         } catch {
             sys.stop()
             throw error
         }
         startLevels()
+    }
+
+    // Fuer den Fall, dass der Mac mitten im Gespraech neu startet: damit laesst sich die
+    // Aufnahme danach zuordnen (und eine nie gemeldete wegwerfen).
+    func writeSessionFile() {
+        let info: [String: Any] = ["app": appBundle, "appName": appName, "asked": !hidden,
+                                   "start": ISO8601DateFormatter().string(from: started)]
+        if let d = try? JSONSerialization.data(withJSONObject: info) {
+            try? d.write(to: dir.appendingPathComponent("session.json"))
+        }
     }
 
     // Live-Pegel beider Spuren fuer die Menueleisten-Anzeige (levels.json im rec-dir)
@@ -388,12 +468,18 @@ final class RecordingSession {
         let url = dir.appendingPathComponent("levels.json")
         t.setEventHandler { [weak self] in
             guard let self else { return }
-            let rawM = self.mic.levelAndReset
-            let rawS = self.sys.levelAndReset
+            var rawM = self.mic.levelAndReset
+            var rawS = self.sys.levelAndReset
+            #if CALLNOTES_TESTING
+            if let sim = Simulation.level { (rawM, rawS) = sim(self.appBundle) }
+            #endif
+            self.soundLock.lock()
+            self._evidence.feed(mic: rawM, sys: rawS, at: Date().timeIntervalSince(self.started))
+            self.soundLock.unlock()
             if rawM > self.soundThreshold || rawS > self.soundThreshold {
-                self.soundLock.lock(); self._lastSound = Date(); self._heardSound = true; self.soundLock.unlock()
+                self.soundLock.lock(); self._lastSound = Date(); self.soundLock.unlock()
             }
-            if self.hidden { return } // Bereitschaft: keine Live-Pegel fuer die UI
+            if self.hidden { return } // verdeckt: keine Live-Pegel fuer die UI
             // Sprache peakt typ. 0.1-0.4 -> anheben, auf 0..1 begrenzen
             let m = min(Double(rawM) * 3.2, 1.0)
             let s = min(Double(rawS) * 3.2, 1.0)
@@ -406,25 +492,32 @@ final class RecordingSession {
         levelsTimer = t
     }
 
+    // endedAt = wann das Gespraech wirklich vorbei war (Mikro zu bzw. letzter Ton). Danach
+    // laeuft die Aufnahme noch kurz weiter, falls es weitergeht; die Verarbeitung schneidet
+    // diesen Nachlauf ueber callSec wieder ab.
     @discardableResult
-    func stopAndFinalize() -> TimeInterval {
+    func stopAndFinalize(endedAt: Date? = nil) -> TimeInterval {
         if debug { log("DEBUG sysPeak=\(sys.peak) bufPeaks=\(sys.bufPeaks.sorted(by: { $0.key < $1.key })) sysFrames=\(sys.framesWritten) micFrames=\(mic.framesWritten)") }
         levelsTimer?.cancel()
         levelsTimer = nil
         try? FileManager.default.removeItem(at: dir.appendingPathComponent("levels.json"))
         sys.stop()
         mic.stop()
-        let dur = Date().timeIntervalSince(started)
+        let full = Date().timeIntervalSince(started)
+        let dur = min(full, max(1, (endedAt ?? Date()).timeIntervalSince(started) + 2))
         let iso = ISO8601DateFormatter()
-        let meta: [String: Any] = [
+        var meta: [String: Any] = [
             "app": appBundle,
             "appName": appName,
             "start": iso.string(from: started),
             "end": iso.string(from: Date()),
             "durationSec": Int(dur),
             "sysFrames": sys.framesWritten,
-            "micFrames": mic.framesWritten
+            "micFrames": mic.framesWritten,
+            "sysGapSec": Int(sys.filledSeconds),
+            "micGapSec": Int(mic.filledSeconds)
         ]
+        if full - dur >= 5 { meta["callSec"] = Int(dur) }
         if let d = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]) {
             try? d.write(to: dir.appendingPathComponent("meta.json"))
         }
@@ -438,9 +531,16 @@ struct WatchConfig {
     var apps: [String] = []
     var minSeconds = 20
     var stopGraceSeconds = 6
+    // In einem laufenden Gespraech ist das Mikro beim Stummschalten oder Neuverbinden kurz zu
+    // (gemessen: 7-32 s). Erst nach dieser Pause gilt es als beendet, sonst zerfaellt es in
+    // zwei Aufnahmen mit zwei Popups.
+    var callGraceSeconds = 40
     var maxHours = 4.0
-    // Aufnahme stoppen, wenn auf beiden Spuren so lange nichts zu hoeren ist (0 = aus)
+    // Verdeckte Aufnahme verwerfen, wenn auf beiden Spuren so lange nichts zu hoeren ist (0 = aus)
     var silenceStopSeconds = 60
+    // Dasselbe fuer ein erkanntes Gespraech: echte Pausen dauerten bis 4:21 Min.
+    var callSilenceStopSeconds = 300
+    var recoverDelaySeconds = 60
     var silenceThresholdDb = -50.0
     var outDir = "~/CallNotes"
     var postScript = ""
@@ -459,6 +559,9 @@ struct WatchConfig {
         c.apps = try RecordingAppList(configuration: obj).enabled
         if let v = obj["minSeconds"] as? Int { c.minSeconds = v }
         if let v = obj["stopGraceSeconds"] as? Int { c.stopGraceSeconds = v }
+        if let v = obj["callGraceSeconds"] as? Int { c.callGraceSeconds = max(c.stopGraceSeconds, v) }
+        if let v = obj["callSilenceStopSeconds"] as? Int { c.callSilenceStopSeconds = max(0, v) }
+        if let v = obj["recoverDelaySeconds"] as? Int { c.recoverDelaySeconds = max(0, v) }
         if let v = obj["maxHours"] as? Double { c.maxHours = v }
         if let v = obj["maxHours"] as? Int { c.maxHours = Double(v) }
         if let v = obj["silenceStopSeconds"] as? Int { c.silenceStopSeconds = max(0, v) }
@@ -604,6 +707,25 @@ func cmdRecord(out: String, seconds: Int?, bundle: String?) {
 
 var signalSources: [DispatchSourceSignal] = []
 
+enum OrphanResult { case processed, neverAsked, unknown }
+
+/// Aufnahme ohne meta.json: aus session.json und Dateizeit nachtragen, was fehlt.
+func recoverOrphan(_ dir: URL) -> OrphanResult {
+    let fm = FileManager.default
+    guard let d = try? Data(contentsOf: dir.appendingPathComponent("session.json")),
+          let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          let start = ISO8601DateFormatter().date(from: o["start"] as? String ?? "") else { return .unknown }
+    guard o["asked"] as? Bool == true else { return .neverAsked }
+    let mic = dir.appendingPathComponent("mic.caf").path
+    let end = (try? fm.attributesOfItem(atPath: mic))?[.modificationDate] as? Date ?? start
+    let meta: [String: Any] = ["app": o["app"] ?? "", "appName": o["appName"] ?? "unbekannt",
+                               "start": o["start"] ?? "", "end": ISO8601DateFormatter().string(from: end),
+                               "durationSec": max(0, Int(end.timeIntervalSince(start))), "recovered": true]
+    guard let m = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]),
+          (try? m.write(to: dir.appendingPathComponent("meta.json"))) != nil else { return .unknown }
+    return .processed
+}
+
 func cmdWatch(configPath: String) {
     let cfg: WatchConfig
     do { cfg = try WatchConfig.load(configPath) } catch {
@@ -625,20 +747,38 @@ func cmdWatch(configPath: String) {
     try? FileManager.default.createDirectory(at: stateDir.appendingPathComponent("pending"), withIntermediateDirectories: true)
     try? FileManager.default.removeItem(at: currentCallFile) // Reste eines Absturzes
     try? FileManager.default.removeItem(at: micActiveFile)
-    // Verwaiste Aufnahmen eines Absturzes (rec-dir ohne meta.json) nach failed/
-    // verschieben — dort macht die Menueleisten-App sie sichtbar (Erneut versuchen).
+    // Verwaiste Aufnahmen (rec-dir ohne meta.json: Mac-Neustart oder Absturz mitten im
+    // Gespraech). Gemeldete Anrufe werden nach dem Start normal verarbeitet, nie gemeldete
+    // verworfen. Ohne session.json (vor 1.8.0) wie bisher nach failed/.
     let failedDir = base.appendingPathComponent("failed")
     try? FileManager.default.createDirectory(at: failedDir, withIntermediateDirectories: true)
+    var recovered: [URL] = []
     for entry in (try? FileManager.default.contentsOfDirectory(at: recBase, includingPropertiesForKeys: nil)) ?? [] {
-        guard entry.hasDirectoryPath,
-              !FileManager.default.fileExists(atPath: entry.appendingPathComponent("meta.json").path) else { continue }
+        guard entry.hasDirectoryPath else { continue }
+        if FileManager.default.fileExists(atPath: entry.appendingPathComponent("meta.json").path) {
+            // Aufnahme fertig, Verarbeitung aber abgebrochen (Neustart). Laeuft sie noch, wartet
+            // der zweite Anstoss an der Sperre und findet danach nichts mehr zu tun.
+            recovered.append(entry)
+            log("Unfertige Verarbeitung wird nachgeholt: \(entry.lastPathComponent)")
+            continue
+        }
         try? FileManager.default.removeItem(at: entry.appendingPathComponent("levels.json"))
-        try? FileManager.default.moveItem(at: entry, to: failedDir.appendingPathComponent(entry.lastPathComponent))
-        log("Verwaiste Aufnahme nach Absturz -> failed/: \(entry.lastPathComponent)")
+        switch recoverOrphan(entry) {
+        case .processed:
+            recovered.append(entry)
+            log("Aufnahme nach Neustart gerettet -> Verarbeitung folgt: \(entry.lastPathComponent)")
+        case .neverAsked:
+            try? FileManager.default.removeItem(at: entry)
+            log("Verdeckte Aufnahme nach Neustart verworfen (war kein gemeldeter Anruf): \(entry.lastPathComponent)")
+        case .unknown:
+            try? FileManager.default.moveItem(at: entry, to: failedDir.appendingPathComponent(entry.lastPathComponent))
+            log("Verwaiste Aufnahme nach Absturz -> failed/: \(entry.lastPathComponent)")
+        }
     }
     let post = expand(cfg.postScript)
-    log("callwatch gestartet. Apps: \(cfg.apps.joined(separator: ", ")) | min \(cfg.minSeconds)s | Stopp nach \(cfg.stopGraceSeconds)s ohne Mikro | Stopp nach \(cfg.silenceStopSeconds)s ohne Ton (\(Int(cfg.silenceThresholdDb)) dB) | Ausgabe \(base.path)")
+    log("callwatch gestartet. Apps: \(cfg.apps.joined(separator: ", ")) | min \(cfg.minSeconds)s | Ende nach \(cfg.callGraceSeconds)s ohne Mikro oder \(max(cfg.silenceStopSeconds, cfg.callSilenceStopSeconds))s ohne Ton | Ausgabe \(base.path)")
 
+    #if !CALLNOTES_TESTING
     // Self-Test beim Start: loest den TCC-Prompt JETZT aus (nicht mitten im ersten
     // Anruf). Bewusst NUR Tap-Create/Destroy — ein voller Aggregate+IOProc-Zyklus
     // im Schnelldurchlauf kann in coreaudiod deadlocken.
@@ -659,17 +799,22 @@ func cmdWatch(configPath: String) {
     if !MicRecorder.ensurePermission() {
         log("WARNUNG: keine Mikrofon-Freigabe — Systemeinstellungen > Datenschutz & Sicherheit > Mikrofon > calltap")
     }
+    #endif
 
     let q = DispatchQueue(label: "at.dasgeht.calltap.watch")
     var session: RecordingSession? = nil
-    var silentSince: Date? = nil
+    var micIdleSince: Date? = nil
     var lastStartError: Date? = nil
     var loggedUnknown = Set<String>()
-    // Nach "Nicht aufnehmen": diese App bis zum Ende des Anrufs nicht erneut aufnehmen
-    var suppressBundle: String? = nil
-    var suppressIdleSince: Date? = nil
-    // Nach Stille-Stopp: diese App haelt das Mikro noch -> naechste Aufnahme erst als Bereitschaft
-    var quietBundle: String? = nil
+    var picker = MicPicker()
+    // Nach "Nein": diese App bis zum Ende ihres Anrufs nicht erneut anfassen (Wert = seit wann
+    // ihr Mikro zu ist). Je App, damit ein abgelehnter Tab keinen anderen Anruf blockiert.
+    var declined: [String: Date?] = [:]
+    // Nach einem Stille-Stopp haelt dieselbe App das Mikro noch: geht es weiter, ist es
+    // derselbe Anruf -> ein schon gegebenes "Ja" gilt weiter.
+    var paused: (key: String, confirmed: Bool)? = nil
+    var watching: String? = nil               // App, die gerade verdeckt geprueft wird (nur fuers Log)
+    var testPids: [pid_t: Bool] = [:]         // Test-Browser erkannt? Je Prozess nur einmal pruefen
     let soundThreshold = Float(pow(10.0, cfg.silenceThresholdDb / 20.0))
 
     func spawnPost(_ dir: URL) {
@@ -698,6 +843,14 @@ func cmdWatch(configPath: String) {
         return parts.prefix(max(cut, 2)).joined(separator: ".")
     }
 
+    func isTestProcess(_ pid: pid_t) -> Bool {
+        if let known = testPids[pid] { return known }
+        if testPids.count > 500 { testPids.removeAll() }
+        let t = Automation.isTest(pid: pid)
+        testPids[pid] = t
+        return t
+    }
+
     func tapTargets(trigger obj: AudioObjectID, bundle: String) -> [AudioObjectID] {
         if cfg.tapScope == "global" { return [] }
         guard !bundle.isEmpty else { return [obj] }
@@ -705,21 +858,22 @@ func cmdWatch(configPath: String) {
         var family: [AudioObjectID] = []
         for p in processObjects() {
             let b = procBundleID(p)
-            if b == base || b.hasPrefix(base + ".") { family.append(p) }
+            if b == base || b.hasPrefix(base + "."), !isTestProcess(procPID(p)) { family.append(p) }
         }
         return family.isEmpty ? [obj] : family
     }
 
     // Live-Status fuer die CallNotes-Menueleisten-App (Popup "wer ist dran?")
-    func writeCurrentCall(_ s: RecordingSession) {
+    func writeCurrentCall(_ s: RecordingSession, idle: Bool = false) {
         let info: [String: Any] = [
+            "idle": idle,
             "dir": s.dir.path,
             "app": s.appBundle,
             "appName": s.appName,
             "start": ISO8601DateFormatter().string(from: s.started)
         ]
         if let d = try? JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted]) {
-            try? d.write(to: currentCallFile)
+            try? d.write(to: currentCallFile, options: .atomic)
         }
     }
 
@@ -738,12 +892,18 @@ func cmdWatch(configPath: String) {
         }
     }
 
-    func finish(_ s: RecordingSession, reason: String) {
-        let dur = s.stopAndFinalize()
+    func isConfirmed(_ s: RecordingSession) -> Bool {
+        FileManager.default.fileExists(atPath: s.dir.appendingPathComponent("confirmed").path)
+    }
+
+    // Gemeldeten Anruf beenden und verarbeiten. endedAt = echtes Gespraechsende.
+    func finish(_ s: RecordingSession, reason: String, endedAt: Date? = nil) {
+        let confirmed = isConfirmed(s)
+        let dur = s.stopAndFinalize(endedAt: endedAt)
         session = nil
-        silentSince = nil
+        micIdleSince = nil
         try? FileManager.default.removeItem(at: currentCallFile)
-        if Int(dur) < cfg.minSeconds {
+        if Int(dur) < cfg.minSeconds, !confirmed { // ein ausdrueckliches "Ja" gilt auch fuer kurze Anrufe
             log("REC ENDE \(s.appBundle) nach \(Int(dur))s (\(reason)) — zu kurz, verworfen")
             try? FileManager.default.removeItem(at: s.dir)
         } else {
@@ -752,42 +912,76 @@ func cmdWatch(configPath: String) {
         }
     }
 
-    // "Nicht aufnehmen" aus dem Popup: sofort stoppen, alles loeschen, nichts verarbeiten —
-    // und dieselbe App bis zum Ende dieses Anrufs nicht erneut anfassen.
+    // "Nein" aus dem Popup: sofort stoppen, alles loeschen, nichts verarbeiten — und dieselbe
+    // App bis zum Ende dieses Anrufs nicht erneut anfassen.
     func discard(_ s: RecordingSession) {
         _ = s.stopAndFinalize()
         session = nil
-        silentSince = nil
-        // generischer Fallback-Name "app" wuerde spaeter FREMDE Prozesse mit-unterdruecken
-        let key = s.appBundle.isEmpty ? s.appName : s.appBundle
-        suppressBundle = key == "app" ? nil : key
-        suppressIdleSince = nil
+        micIdleSince = nil
+        declined[appKey(s.appBundle, name: s.appName)] = .some(nil)
         try? FileManager.default.removeItem(at: currentCallFile)
         try? FileManager.default.removeItem(at: s.dir)
         log("REC VERWORFEN (\(s.appBundle)) auf Nutzerwunsch — dieser Anruf wird nicht aufgenommen")
     }
 
-    // Aufnahme ohne jeden Ton: wegwerfen statt verarbeiten (nichts ins failed/, keine Notiz)
-    func dropSilent(_ s: RecordingSession, announce: Bool) {
-        let wasHidden = s.hidden
+    // Verdeckte Aufnahme, die nie nach einem Gespraech klang: spurlos weg.
+    func dropHidden(_ s: RecordingSession, why: String?) {
+        let e = s.evidence
         let dur = s.stopAndFinalize()
         session = nil
-        silentSince = nil
-        if !wasHidden { try? FileManager.default.removeItem(at: currentCallFile) }
+        micIdleSince = nil
         try? FileManager.default.removeItem(at: s.dir)
-        if announce { log("REC VERWORFEN \(s.appBundle) nach \(Int(dur))s — auf beiden Spuren nichts zu hoeren") }
+        if let why {
+            log("Kein Gespraech: \(s.appName) nach \(Int(dur))s (\(why); du \(e.own)s, Gegenseite \(e.remote)s zu hoeren) — nichts gespeichert")
+        }
+    }
+
+    func appKey(_ bundle: String, name: String) -> String { bundle.isEmpty ? name : baseBundle(bundle) }
+
+    func startHidden(_ c: MicCandidate, object: AudioObjectID) {
+        if let le = lastStartError, Date().timeIntervalSince(le) < 60 { return } // kein Prompt-/Fehler-Sturm
+        let name = shortName(c.bundle, pid: c.pid)
+        let dir = recBase.appendingPathComponent(dirStamp(Date()) + "_" + name)
+        let s = RecordingSession(dir: dir, appBundle: c.bundle, appName: name)
+        s.soundThreshold = soundThreshold
+        do {
+            try s.start(tapProcesses: tapTargets(trigger: object, bundle: c.bundle))
+            session = s
+            if watching != c.key {
+                watching = c.key
+                log("Mikro offen: \(name) — hoere mit, ob es ein Gespraech ist")
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            lastStartError = Date()
+            log("REC START FEHLER (\(c.bundle)): \(error)")
+        }
+    }
+
+    // Klingt nach Gespraech: jetzt als Anruf melden (Popup). Der Anfang ist schon in der Aufnahme.
+    func announce(_ s: RecordingSession, key: String) {
+        s.hidden = false
+        s.writeSessionFile()
+        if let p = paused, p.key == key, p.confirmed {
+            FileManager.default.createFile(atPath: s.dir.appendingPathComponent("confirmed").path, contents: nil)
+        }
+        paused = nil
+        watching = nil
+        writeCurrentCall(s)
+        log("REC START \(s.appBundle.isEmpty ? s.appName : s.appBundle) (Gespraech erkannt nach \(Int(Date().timeIntervalSince(s.started)))s) -> \(s.dir.path)")
     }
 
     let timer = DispatchSource.makeTimerSource(queue: q)
     timer.schedule(deadline: .now() + 1, repeating: 2.0)
     timer.setEventHandler {
+        let now = Date()
         // Abbruch-Wunsch der UI? (Marker-Datei im Aufnahme-Ordner)
         if let s = session, FileManager.default.fileExists(atPath: s.dir.appendingPathComponent("abort").path) {
             discard(s)
         }
 
         do {
-            if try recordingApps.reload(from: listConfigURL, isRecording: session != nil) {
+            if try recordingApps.reload(from: listConfigURL, isRecording: session.map { !$0.hidden } ?? false) {
                 loggedUnknown.removeAll()
                 lastStartError = nil
                 log("Anruf-Liste aktualisiert: \(recordingApps.enabled.joined(separator: ", "))")
@@ -799,120 +993,124 @@ func cmdWatch(configPath: String) {
             listReadError = message
         }
 
-        var active: (AudioObjectID, String)? = nil
+        // Wer hat gerade das Mikro offen?
+        var candidates: [MicCandidate] = []
+        var objects: [pid_t: AudioObjectID] = [:]
         var micApp: (bundle: String, name: String, listed: Bool)? = nil
-        for p in processObjects() {
-            guard procIsRunningInput(p) else { continue }
-            let bundle = procBundleID(p)
+        for (p, bundle, pid) in micUsers() {
             // Nie auf sich selbst triggern — direkt gestartete Binaries haben in
             // CoreAudio KEINE Bundle-ID, deshalb zusaetzlich der Prozessname.
-            if bundle == "at.dasgeht.calltap" || processName(procPID(p)) == "calltap" { continue }
+            if bundle == "at.dasgeht.calltap" || processName(pid) == "calltap" { continue }
+            if isTestProcess(pid) {
+                if loggedUnknown.insert("test-\(pid)").inserted {
+                    log("Test-Browser ignoriert: \(bundle.isEmpty ? processName(pid) : bundle) (Prozess \(pid))")
+                }
+                continue
+            }
             let listed = recordingApps.matches(bundle)
-            // Erste mikro-aktive App fuer den Live-Monitor merken; eine gelistete
-            // App hat Vorrang (die wird ja ohnehin gleich aufgenommen).
+            // Erste mikro-aktive App fuer den Live-Monitor merken; eine gelistete App hat Vorrang.
             if micApp == nil || (listed && !(micApp?.listed ?? true)) {
-                micApp = (bundle, shortName(bundle, pid: procPID(p)), listed)
+                micApp = (bundle, shortName(bundle, pid: pid), listed)
             }
             if listed {
-                active = (p, bundle)
-                break
+                candidates.append(MicCandidate(key: appKey(bundle, name: shortName(bundle, pid: pid)), bundle: bundle, pid: pid))
+                objects[pid] = p
             } else if session == nil {
-                let key = bundle.isEmpty ? "pid-\(procPID(p))" : bundle
-                if !loggedUnknown.contains(key) {
-                    loggedUnknown.insert(key)
-                    log("INFO: Mikro aktiv bei nicht gelisteter App: \(key) (\(processName(procPID(p)))) — falls Telefonate darueber laufen, in callwatch.json bei 'apps' ergaenzen")
+                let key = bundle.isEmpty ? "pid-\(pid)" : bundle
+                if loggedUnknown.insert(key).inserted {
+                    log("INFO: Mikro aktiv bei nicht gelisteter App: \(key) (\(processName(pid))) — falls Telefonate darueber laufen, in callwatch.json bei 'apps' ergaenzen")
                 }
             }
         }
         writeMicActive(micApp, recording: session.map { !$0.hidden } ?? false)
 
-        // Unterdrueckung nach "Nicht aufnehmen": solange dieselbe App das Mikro haelt,
-        // nicht neu starten; erst wenn der Anruf wirklich vorbei ist, wieder scharf.
-        if let sb = suppressBundle {
-            let stillActive = active.map { $0.1.isEmpty ? shortName($0.1, pid: procPID($0.0)) == sb : ($0.1 == sb) } ?? false
-            if stillActive {
-                suppressIdleSince = nil
-                return
-            }
-            if suppressIdleSince == nil { suppressIdleSince = Date() }
-            if let si = suppressIdleSince, Date().timeIntervalSince(si) >= Double(cfg.stopGraceSeconds) {
-                suppressBundle = nil
-                suppressIdleSince = nil
-                log("Abbruch-Sperre aufgehoben — naechster Anruf wird wieder aufgenommen")
+        // Nach "Nein": erst wieder scharf, wenn das Mikro dieser App laenger zu ist als bei
+        // einem kurzen Stummschalten (sonst kaeme mitten im selben Anruf die naechste Frage).
+        for (key, idle) in declined {
+            if candidates.contains(where: { $0.key == key }) {
+                declined[key] = .some(nil)
+            } else if let since = idle {
+                if now.timeIntervalSince(since) >= Double(cfg.callGraceSeconds) {
+                    declined[key] = nil
+                    log("Sperre nach Nein aufgehoben (\(key)) — naechster Anruf wird wieder erkannt")
+                }
+            } else {
+                declined[key] = .some(now)
             }
         }
 
-        if let (obj, bundle) = active {
-            silentSince = nil
-            if session == nil {
-                if let le = lastStartError, Date().timeIntervalSince(le) < 60 { return } // kein Prompt-/Fehler-Sturm
-                let name = shortName(bundle, pid: procPID(obj))
-                let dir = recBase.appendingPathComponent(dirStamp(Date()) + "_" + name)
-                let s = RecordingSession(dir: dir, appBundle: bundle, appName: name)
-                s.soundThreshold = soundThreshold
-                // Nach einem Stille-Stopp haelt dieselbe App das Mikro noch: still in
-                // Bereitschaft mitschneiden, erst bei Ton als Anruf melden.
-                s.hidden = quietBundle == bundle
-                do {
-                    let targets = tapTargets(trigger: obj, bundle: bundle)
-                    try s.start(tapProcesses: targets)
-                    session = s
-                    if !s.hidden {
-                        writeCurrentCall(s)
-                        log("REC START \(bundle.isEmpty ? name : bundle) (tap: \(targets.isEmpty ? "global" : "\(targets.count) prozess(e)")) -> \(dir.path)")
-                    }
-                } catch {
-                    lastStartError = Date()
-                    log("REC START FEHLER (\(bundle)): \(error)")
-                }
-            } else if let s = session, s.hidden {
-                if s.heardSound {
-                    // Wieder Ton: die Bereitschafts-Aufnahme wird zum echten Anruf
-                    // (die Sekunden davor sind schon drin).
-                    s.hidden = false
-                    quietBundle = nil
-                    writeCurrentCall(s)
-                    log("REC START \(s.appBundle.isEmpty ? s.appName : s.appBundle) (Ton nach Stille-Pause) -> \(s.dir.path)")
-                } else if Date().timeIntervalSince(s.started) >= Double(max(cfg.silenceStopSeconds, 30)) {
-                    dropSilent(s, announce: false) // Bereitschaft rotieren, Platte bleibt frei
-                }
-            } else if let s = session, cfg.silenceStopSeconds > 0,
-                      Date().timeIntervalSince(s.lastSound) >= Double(cfg.silenceStopSeconds) {
-                // Mikro offen, aber auf beiden Spuren nichts zu hoeren
-                let secs = cfg.silenceStopSeconds
-                if s.heardSound {
-                    finish(s, reason: "\(secs)s nichts zu hoeren")
-                } else {
-                    dropSilent(s, announce: true)
-                }
-                quietBundle = s.appBundle
-                log("Mikro bleibt bei \(s.appName) offen, aber ohne Ton -> Bereitschaft, Aufnahme erst wieder bei Ton")
-            } else if let s = session, Date().timeIntervalSince(s.started) > cfg.maxHours * 3600 {
-                finish(s, reason: "Maximaldauer erreicht")
-            }
-        } else if let s = session {
-            if s.hidden {
-                dropSilent(s, announce: false)
-                quietBundle = nil
+        let runningKey = session.map { appKey($0.appBundle, name: $0.appName) }
+        let running = session.map {
+            MicPicker.Running(key: runningKey ?? "", asked: !$0.hidden,
+                              heardRemote: $0.evidence.remote >= CallEvidence.remoteNeeded, started: $0.started)
+        }
+        let choice = picker.pick(candidates, running: running, declined: Set(declined.keys), now: now)
+        if let p = paused, !candidates.contains(where: { $0.key == p.key }) { paused = nil }
+
+        // Noch nicht gemeldet: pruefen, verwerfen oder melden
+        if let s = session, s.hidden, let key = runningKey {
+            let age = now.timeIntervalSince(s.started)
+            guard let c = choice, c.key == key else {
+                let gone = !candidates.contains { $0.key == key }
+                dropHidden(s, why: gone ? "Mikro wieder zu" : nil)
+                if gone { watching = nil }
+                if let c = choice, let o = objects[c.pid] { startHidden(c, object: o) }
                 return
             }
-            quietBundle = nil
-            if silentSince == nil { silentSince = Date() }
-            if let ss = silentSince, Date().timeIntervalSince(ss) >= Double(cfg.stopGraceSeconds) {
-                finish(s, reason: "Anruf beendet")
+            let quietFor = now.timeIntervalSince(s.lastSound)
+            if s.evidence.looksLikeCall(browser: isBrowser(key)) {
+                announce(s, key: key)
+            } else if cfg.silenceStopSeconds > 0, quietFor >= Double(cfg.silenceStopSeconds) {
+                dropHidden(s, why: nil) // still: neu ansetzen, Platte bleibt frei
+            } else if age > (s.evidence.own >= 60 ? 3600 : 900) {
+                dropHidden(s, why: "zu lange ohne Gegenseite")
             }
-        } else {
-            quietBundle = nil
+            return
         }
+
+        // Gemeldeter Anruf laeuft
+        if let s = session, let key = runningKey {
+            if choice != nil {
+                if micIdleSince != nil { writeCurrentCall(s) }
+                micIdleSince = nil
+                let stop = max(cfg.silenceStopSeconds, cfg.callSilenceStopSeconds)
+                if cfg.silenceStopSeconds > 0, now.timeIntervalSince(s.lastSound) >= Double(stop) {
+                    let confirmed = isConfirmed(s)
+                    finish(s, reason: "\(stop)s nichts zu hoeren", endedAt: s.lastSound)
+                    paused = (key, confirmed)
+                    log("Mikro bleibt bei \(s.appName) offen, aber ohne Ton -> hoere verdeckt weiter mit")
+                } else if now.timeIntervalSince(s.started) > cfg.maxHours * 3600 {
+                    let confirmed = isConfirmed(s)
+                    finish(s, reason: "Maximaldauer erreicht")
+                    paused = (key, confirmed)
+                }
+                return
+            }
+            if micIdleSince == nil { micIdleSince = now; writeCurrentCall(s, idle: true) }
+            // Wartet schon der naechste Anruf in einer anderen App, nicht auf Fortsetzung hoffen.
+            let other = candidates.contains { $0.key != key && declined[$0.key] == nil }
+            let grace = other ? cfg.stopGraceSeconds : cfg.callGraceSeconds
+            if let i = micIdleSince, now.timeIntervalSince(i) >= Double(grace) {
+                finish(s, reason: "Anruf beendet", endedAt: i)
+            }
+            return
+        }
+
+        if let c = choice, let o = objects[c.pid] { startHidden(c, object: o) } else if candidates.isEmpty { watching = nil }
     }
     timer.resume()
+
+    // Nach einem Neustart gerettete Anrufe: kurz warten, bis die externe Platte da ist.
+    for (i, dir) in recovered.enumerated() {
+        q.asyncAfter(deadline: .now() + .seconds(cfg.recoverDelaySeconds + i)) { spawnPost(dir) }
+    }
 
     for sig in [SIGINT, SIGTERM] {
         signal(sig, SIG_IGN)
         let src = DispatchSource.makeSignalSource(signal: sig, queue: q)
         src.setEventHandler {
             if let s = session {
-                if s.hidden || !s.heardSound { dropSilent(s, announce: !s.hidden) } else { finish(s, reason: "callwatch gestoppt") }
+                if s.hidden { dropHidden(s, why: "callwatch gestoppt") } else { finish(s, reason: "callwatch gestoppt", endedAt: micIdleSince) }
             }
             log("callwatch beendet.")
             exit(0)
@@ -927,7 +1125,7 @@ func cmdWatch(configPath: String) {
 
 func usage() -> Never {
     print("""
-    calltap v1.4.0 — Telefonat-Recorder (2 Spuren: Mikro + Systemaudio der Call-App)
+    calltap v1.8.0 — Telefonat-Recorder (2 Spuren: Mikro + Systemaudio der Call-App)
 
     Nutzung:
       calltap procs [--watch]                     Audio-Prozesse (wer nutzt das Mikro?)

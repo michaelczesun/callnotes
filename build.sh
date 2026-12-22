@@ -22,7 +22,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # ein in-place ueberschriebenes Binary wird beim naechsten Start mit
 # "Code Signature Invalid" gekillt (Menueleisten-App waere nach Updates weg).
 rm -f "$APP/Contents/MacOS/calltap"
-swiftc -O -parse-as-library calltap.swift RecordingApps.swift -o "$APP/Contents/MacOS/calltap" \
+swiftc -O -parse-as-library calltap.swift RecordingApps.swift CallDetection.swift -o "$APP/Contents/MacOS/calltap" \
   -framework CoreAudio -framework AudioToolbox -framework AVFoundation -framework Foundation
 cp calltap-Info.plist "$APP/Contents/Info.plist"
 cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns" 2>/dev/null || true

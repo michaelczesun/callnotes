@@ -10,7 +10,7 @@ import AppKit
 import AVFoundation
 
 let kConfigPath = NSString(string: "~/.config/callnotes/config.json").expandingTildeInPath
-let kAppVersion = "1.7.0"
+let kAppVersion = "1.8.0"
 let kRepoURL = "https://github.com/michaelczesun/callnotes"
 
 // Capture before the process-local native-dialog override is installed.
@@ -145,7 +145,11 @@ final class Store: ObservableObject {
     private var poppedFor = ""
     // Hat Michael im Popup "Ja, aufnehmen" gedrueckt? (Marker-Datei "confirmed" im Aufnahme-Ordner)
     @Published var callConfirmed = false
+    @Published var callIdle = false       // Mikro gerade zu: stummgeschaltet oder aufgelegt
+    @Published var callAskedAfter = 0     // Sekunden, die beim Fragen schon in der Aufnahme waren
+    private var popupHideAt: Date?        // Popup von selbst wegraeumen
     private var tick = 0
+    private let popupSeconds: TimeInterval = 30
 
     init(configPath: String = kConfigPath, showcase: String? = nil) {
         self.configPath = configPath
@@ -199,6 +203,7 @@ final class Store: ObservableObject {
                      L("2026-07-02-1731-anruf-stefan-catering-angebot.md", "2026-07-02-1731-call-stefan-catering-offer.md")]
         if mode == "call" || mode.hasPrefix("popup") {
             callConfirmed = mode != "popup"  // "popup" = die Ja/Nein-Frage, sonst bestaetigt
+            callAskedAfter = 62
             currentCall = CurrentCall(dir: "/tmp/callnotes-demo", appName: "WhatsApp",
                                       start: Date().addingTimeInterval(-222))
             callElapsed = "3:42"
@@ -408,10 +413,26 @@ final class Store: ObservableObject {
             if poppedFor != dir {
                 poppedFor = dir
                 participantFields = [""]
-                // App neu gestartet waehrend eines bestaetigten Anrufs: nicht nochmal fragen
+                callAskedAfter = Int(Date().timeIntervalSince(start))
+                // Schon bestaetigt (App neu gestartet, oder derselbe Anruf nach einer langen
+                // Pause): nicht nochmal fragen.
                 callConfirmed = FileManager.default.fileExists(atPath: dir + "/confirmed")
-                CallPopupPanel.shared.show(store: self)
+                if !callConfirmed {
+                    popupHideAt = Date().addingTimeInterval(popupSeconds)
+                    CallPopupPanel.shared.show(store: self)
+                }
             }
+        }
+        let idle = obj["idle"] as? Bool ?? false
+        if callIdle != idle {
+            callIdle = idle
+            if idle { CallPopupPanel.shared.hide() } // aufgelegt: nichts mehr zu entscheiden
+        }
+        // Nicht beantwortet = wegklicken: Aufnahme laeuft weiter, das Fenster steht nicht das
+        // ganze Gespraech im Weg. "Nicht aufnehmen" bleibt im Menueleisten-Panel.
+        if let h = popupHideAt, Date() >= h {
+            popupHideAt = nil
+            if participantFields.allSatisfy({ $0.trimmingCharacters(in: .whitespaces).isEmpty }) { CallPopupPanel.shared.hide() }
         }
         let el = Int(Date().timeIntervalSince(start))
         callElapsed = String(format: "%d:%02d", el / 60, el % 60)
@@ -504,6 +525,7 @@ final class Store: ObservableObject {
         guard let call = currentCall else { return }
         FileManager.default.createFile(atPath: call.dir + "/confirmed", contents: nil)
         callConfirmed = true
+        popupHideAt = Date().addingTimeInterval(popupSeconds)
         status = L("Wird aufgenommen — nach dem Auflegen läuft die Verarbeitung von selbst.",
                    "Recording — processing starts by itself after you hang up.")
     }
@@ -640,13 +662,14 @@ final class Store: ObservableObject {
         }
     }
 
-    // Kaputte Aufnahmen endgueltig loeschen (z.B. leere Spuren — Retry bringt nichts)
+    // Kaputte Aufnahmen wegraeumen (z.B. leere Spuren — Retry bringt nichts). In den Papierkorb,
+    // nicht endgueltig: ein Klick daneben hat sonst alle auf einmal vernichtet.
     func discardFailed() {
         let dir = baseDir + "/failed"
         for it in ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []) where !it.hasPrefix(".") {
-            try? FileManager.default.removeItem(atPath: dir + "/" + it)
+            try? FileManager.default.trashItem(at: URL(fileURLWithPath: dir + "/" + it), resultingItemURL: nil)
         }
-        status = L("Fehlgeschlagene Aufnahmen verworfen.", "Failed recordings discarded.")
+        status = L("Fehlgeschlagene Aufnahmen liegen im Papierkorb.", "Failed recordings moved to the Trash.")
         refreshNotes()
     }
 
@@ -716,8 +739,9 @@ final class CallPopupPanel {
             let f = screen.visibleFrame
             p.setFrameTopLeftPoint(NSPoint(x: f.maxX - 360, y: f.maxY - 8))
         }
+        // Bewusst KEIN makeKey(): das Fenster bekam sonst die Tastatur, und ein Enter oder Esc
+        // aus der App davor hat "Ja" bzw. "Nein" (= Aufnahme weg) ausgeloest.
         p.orderFrontRegardless()
-        p.makeKey()
         panel = p
     }
 
@@ -817,7 +841,7 @@ struct HelpView: View {
                 Group {
                     Text(L("SO FUNKTIONIERT ES", "HOW IT WORKS")).font(.caption2.weight(.bold)).foregroundColor(.secondary)
                     HelpTopic(icon: "waveform.badge.mic", title: L("Automatische Aufnahme", "Automatic recording"),
-                              body_: L("Sobald eine Telefonie-App (FaceTime, iPhone-Anruf, WhatsApp, Zoom, Teams, Signal, Telegram, Discord) dein Mikrofon nutzt, startet die Aufnahme — zwei getrennte Spuren: dein Mikro und der Ton der Gegenseite. Nach dem Auflegen stoppt sie von selbst; Anrufe unter 20 Sekunden werden verworfen.", "As soon as a calling app (FaceTime, iPhone calls, WhatsApp, Zoom, Teams, Signal, Telegram, Discord) uses your microphone, recording starts — two separate tracks: your mic and the caller's audio. It stops automatically when you hang up; calls under 20 seconds are discarded."))
+                              body_: L("Sobald eine Telefonie-App (FaceTime, iPhone-Anruf, WhatsApp, Zoom, Teams, Signal, Telegram, Discord) dein Mikrofon nutzt, hört CallNotes verdeckt mit, in zwei getrennten Spuren: dein Mikro und der Ton der Gegenseite. Sobald beide Seiten reden, fragt ein Popup, ob aufgenommen werden soll. Der Anfang ist dann schon dabei. Klingt es nie nach einem Gespräch (Sprachnachricht, Test, vergessener Tab), wird nichts gespeichert. Nach dem Auflegen läuft alles von selbst.", "As soon as a calling app (FaceTime, iPhone calls, WhatsApp, Zoom, Teams, Signal, Telegram, Discord) uses your microphone, CallNotes listens along silently on two separate tracks: your mic and the other side's audio. Once both sides are talking, a popup asks whether to record. The beginning is already included then. If it never sounds like a conversation (voice message, test, forgotten tab), nothing is kept. After you hang up, everything runs by itself."))
                     HelpTopic(icon: "doc.text", title: L("Die fertige Notiz", "The finished note"),
                               body_: L("Etwa eine Minute nach dem Auflegen liegt die Notiz im Notizen-Ordner: KI-Kurzfassung, besprochene Punkte, Zusagen & To-dos und das komplette Dialog-Transkript mit Sprechern. Dazu ein Audio-Archiv als m4a (links du, rechts Gegenseite).", "About a minute after hanging up, the note appears in your notes folder: an AI summary, discussion points, commitments & to-dos, and the full dialogue transcript with speakers. Plus an m4a audio archive (you on the left, caller on the right)."))
                     HelpTopic(icon: "person.2.wave.2", title: L("Konferenzen & Sprecher-Zuordnung", "Conference calls & speaker assignment"),
@@ -839,8 +863,8 @@ struct HelpView: View {
                     HelpTopic(icon: "folder", title: L("Speicherorte", "Storage locations"),
                               body_: L("**Notizen**: Zielordner der fertigen .md-Notizen — ideal ist dein Obsidian-Vault. **Audio-Archiv**: die m4a-Dateien. **Kopie (extern)**: optionaler Spiegel z. B. auf der externen Platte; wird nach jedem Anruf synchronisiert, verpasste Syncs werden automatisch nachgeholt.", "**Notes**: destination folder for the finished .md notes — your Obsidian vault is ideal. **Audio archive**: the m4a files. **Mirror (external)**: an optional copy, e.g. on an external drive; synced after every call, and missed syncs are caught up automatically."))
                     HelpTopic(icon: "phone.arrow.down.left", title: L("Warum kommt kein Popup?", "Why is there no popup?"),
-                              body_: L("Das Popup erscheint erst, wenn ein Anruf WIRKLICH läuft — die Call-App also dein Mikrofon nutzt. Teams/WhatsApp nur zu öffnen genügt nicht. Test: Ruf jemanden an — das Menüleisten-Symbol wird aktiv und das Popup öffnet sich. Kommt es trotzdem nicht: Der Punkt oben rechts im Panel muss GRÜN sein (sonst ./install.sh erneut ausführen), und die App muss in den Einstellungen unter Apps stehen.",
-                                        "The popup only appears once a call is REALLY running — i.e. the call app is using your microphone. Just opening Teams/WhatsApp is not enough. Test: call someone — the menu bar icon becomes active and the popup opens. If it still doesn't: the dot in the panel's top right must be GREEN (otherwise re-run ./install.sh), and the app must be listed under Apps in settings."))
+                              body_: L("Das Popup erscheint erst, wenn beide Seiten zu hören waren, meist innerhalb der ersten Minute. Der Anfang ist trotzdem in der Aufnahme. Teams/WhatsApp nur zu öffnen genügt nicht, und wenn du allein in einem Meeting wartest, kommt es erst, sobald jemand dazukommt. Kommt es trotzdem nicht: Der Punkt oben rechts im Panel muss GRÜN sein (sonst ./install.sh erneut ausführen), und die App muss in den Einstellungen unter Apps stehen.",
+                                        "The popup only appears once both sides have been heard, usually within the first minute. The beginning is in the recording anyway. Just opening Teams/WhatsApp is not enough, and while you wait alone in a meeting it stays quiet until someone joins. If it still doesn't: the dot in the panel's top right must be GREEN (otherwise re-run ./install.sh), and the app must be listed under Apps in settings."))
                     HelpTopic(icon: "cpu", title: L("Transkription: Whisper, Parakeet oder Groq", "Transcription: Whisper, Parakeet or Groq"),
                               body_: L("**Whisper** läuft komplett offline auf deinem Mac (privat, bewährt). **Parakeet** (NVIDIA TDT v3) läuft ebenfalls lokal, ist die schnellste Option und kennt keine Whisper-Wiederholungsschleifen — 25 europäische Sprachen; einmalig ~700 MB laden: `./install.sh --with-parakeet`. **Groq** ist eine Cloud-API und bei langen Gesprächen sehr schnell — dafür verlässt das Audio deinen Mac (Key gratis auf console.groq.com).", "**Whisper** runs entirely offline on your Mac (private, proven). **Parakeet** (NVIDIA TDT v3) also runs locally, is the fastest option and has no Whisper-style repetition loops — 25 European languages; one-time ~700 MB download: `./install.sh --with-parakeet`. **Groq** is a cloud API, very fast for long calls — but the audio leaves your Mac (free key at console.groq.com)."))
                     HelpTopic(icon: "brain", title: L("KI-Zusammenfassung: deine Wahl", "AI summary: your choice"),
@@ -1161,6 +1185,8 @@ struct WaveRow: View {
     }
 }
 
+func clock(_ seconds: Int) -> String { String(format: "%d:%02d", seconds / 60, seconds % 60) }
+
 // Die Frage beim Anrufbeginn: Ja = aufnehmen, Nein = alles verwerfen.
 struct RecordQuestionView: View {
     @EnvironmentObject var store: Store
@@ -1172,15 +1198,13 @@ struct RecordQuestionView: View {
                     Text(L("Nein", "No")).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered).controlSize(.large)
-                .keyboardShortcut(.cancelAction)
                 Button { store.confirmRecording() } label: {
                     Text(L("Ja, aufnehmen", "Yes, record")).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent).tint(.indigo).controlSize(.large)
-                .keyboardShortcut(.defaultAction)
             }
-            Text(L("Nach dem Auflegen läuft die Verarbeitung von selbst.",
-                   "Processing starts by itself after you hang up."))
+            Text(L("Der Anfang ist schon dabei. Bei Nein bleibt nichts gespeichert.",
+                   "The beginning is already included. With No, nothing is kept."))
                 .font(.caption).foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -1257,7 +1281,7 @@ struct CallPopupView: View {
                         .fontWeight(.semibold)
                     Text(store.callConfirmed
                          ? L("via \(store.currentCall?.appName ?? "?") — wer ist dran? (optional)", "via \(store.currentCall?.appName ?? "?") — who's on the line? (optional)")
-                         : L("via \(store.currentCall?.appName ?? "?")", "via \(store.currentCall?.appName ?? "?")"))
+                         : L("via \(store.currentCall?.appName ?? "?"), läuft seit \(clock(store.callAskedAfter))", "via \(store.currentCall?.appName ?? "?"), running for \(clock(store.callAskedAfter))"))
                         .font(.caption).foregroundColor(.secondary)
                 }
             }
@@ -1631,6 +1655,12 @@ struct MenuPanelView: View {
                         Text("\(call.appName) · \(store.callElapsed)").font(.callout.weight(.semibold))
                         Spacer()
                     }
+                    if store.callIdle {
+                        Text(L("Mikro ist zu. Geht es gleich weiter, bleibt es eine Aufnahme.",
+                               "Microphone is closed. If it continues shortly, it stays one recording."))
+                            .font(.caption).foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     WaveRow(label: L("Du", "You"), color: .indigo, levels: store.micLevels)
                     WaveRow(label: L("Gegenseite", "Caller"), color: .pink, levels: store.sysLevels)
                     Divider()
@@ -1662,7 +1692,7 @@ struct MenuPanelView: View {
                                 .font(.callout.weight(.semibold))
                                 .fixedSize(horizontal: false, vertical: true)
                             if m.listed {
-                                Text(L("Aufnahme startet …", "Recording starting …"))
+                                Text(L("Hört mit, ob es ein Gespräch wird …", "Listening whether this becomes a call …"))
                                     .font(.caption).foregroundColor(.secondary)
                             } else {
                                 Text(L("Wird nicht aufgenommen — nicht in deiner Anruf-Liste.", "Not being recorded — not in your call list."))
@@ -1691,8 +1721,8 @@ struct MenuPanelView: View {
                         Image(systemName: safeSymbol(["waveform.badge.magnifyingglass", "waveform"]))
                             .foregroundColor(.secondary)
                         Text(store.daemonRunning
-                             ? L("Bereit. Sobald in einer Call-App wirklich ein Anruf läuft (Mikrofon aktiv), startet die Aufnahme von selbst und ein Popup erscheint. Die App nur zu öffnen reicht nicht.",
-                                 "Ready. As soon as a call is actually running in a call app (microphone active), recording starts by itself and a popup appears. Just opening the app is not enough.")
+                             ? L("Bereit. Sobald in einer Call-App beide Seiten reden, fragt ein Popup, ob aufgenommen werden soll. Der Anfang ist dann schon dabei.",
+                                 "Ready. Once both sides are talking in a call app, a popup asks whether to record. The beginning is already included then.")
                              : L("Der Aufnahme-Dienst läuft nicht. Einmal ./install.sh im Repo ausführen oder den Mac neu starten.",
                                  "The recording service is not running. Run ./install.sh in the repo once, or restart your Mac."))
                             .font(.caption)

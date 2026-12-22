@@ -50,6 +50,10 @@ def failure(kind, language, context=""):
         return choose(language, "Beide Spuren sind leer oder nicht transkribierbar.", "Both audio tracks are empty or could not be transcribed.")
     if kind == "merge":
         return choose(language, "Das zusammengeführte Transkript ist leer.", "The merged transcript is empty.")
+    if kind == "note":
+        return choose(language, "Die Notiz konnte nicht geschrieben werden (Platte voll oder Notizen-Ordner nicht erreichbar).", "The note could not be written (disk full or notes folder not reachable).")
+    if kind == "archive":
+        return choose(language, "Die Notiz ist fertig, aber das Audio kam nicht ins Archiv (Platte angesteckt?).", "The note is done, but the audio did not reach the archive (is the disk connected?).")
     return choose(language, "Verarbeitung fehlgeschlagen. Details stehen im Verarbeitungsprotokoll.", "Processing failed. See the processing log for details.")
 
 
@@ -63,6 +67,9 @@ def localize_failure(raw, language):
         return failure("tracks", language)
     if raw in ("Dialog-Merge leer", "Das zusammengeführte Transkript ist leer.", "The merged transcript is empty."):
         return failure("merge", language)
+    for kind in ("note", "archive"):
+        if raw in (failure(kind, "de"), failure(kind, "en")):
+            return failure(kind, language)
     return failure("unknown", language)
 
 
@@ -117,7 +124,8 @@ def main():
         print(shell_values({"UI_LANGUAGE": language,
                             "T_PH_TRANS": phase("transcribe", language), "T_PH_DIA": phase("speakers", language),
                             "T_PH_AI": phase("summary", language), "T_PH_STORE": phase("archive", language),
-                            "T_FAIL_TRACKS": failure("tracks", language), "T_FAIL_MERGE": failure("merge", language)}))
+                            "T_FAIL_TRACKS": failure("tracks", language), "T_FAIL_MERGE": failure("merge", language),
+                            "T_FAIL_NOTE": failure("note", language), "T_FAIL_ARCHIVE": failure("archive", language)}))
     elif args.command == "phase":
         print(phase(args.arguments[0], language))
     elif args.command == "failure":

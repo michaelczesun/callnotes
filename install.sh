@@ -29,7 +29,9 @@ bash build.sh
 rm -rf "$HOME/Applications/CallNotes.app" 2>/dev/null || true
 
 # 3) Config anlegen (bestehende bleibt unangetastet), postScript auf dieses Repo zeigen
-mkdir -p "$CFG_DIR" "$HOME/CallNotes/rec" "$HOME/CallNotes/log" "$HOME/CallNotes/audio" "$HOME/CallNotes/failed"
+# launchd-Logs liegen bewusst intern: zeigt ~/CallNotes auf eine externe Platte, startet
+# launchd die Dienste sonst gar nicht (Exit 78).
+mkdir -p "$HOME/Library/Logs/CallNotes" "$CFG_DIR" "$HOME/CallNotes/rec" "$HOME/CallNotes/log" "$HOME/CallNotes/audio" "$HOME/CallNotes/failed"
 if [ ! -f "$CFG" ]; then
   cp config.example.json "$CFG"
   echo "Config angelegt: $CFG (Speicherorte aendern: CallNotes.app oder direkt editieren)"
@@ -131,9 +133,9 @@ launchctl bootstrap "gui/$UID_NUM" "$UI_PLIST" 2>/dev/null \
 
 sleep 2
 if launchctl print "gui/$UID_NUM/at.dasgeht.callwatch" 2>/dev/null | grep -q 'state = running'; then
-  echo "Daemon laeuft (at.dasgeht.callwatch). Log: ~/CallNotes/log/callwatch.log"
+  echo "Daemon laeuft (at.dasgeht.callwatch). Log: ~/Library/Logs/CallNotes/callwatch.log"
 else
-  echo "WARNUNG: Daemon nicht im Zustand 'running' — Log pruefen: ~/CallNotes/log/callwatch.log"
+  echo "WARNUNG: Daemon nicht im Zustand 'running' — Log pruefen: ~/Library/Logs/CallNotes/callwatch.log"
 fi
 echo "Menueleisten-App gestartet (Telefon-Symbol oben rechts)."
 

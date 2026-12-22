@@ -52,6 +52,10 @@ struct AppText {
             return text("Beide Spuren sind leer oder nicht transkribierbar.", "Both audio tracks are empty or could not be transcribed.")
         case "Dialog-Merge leer", "Das zusammengeführte Transkript ist leer.", "The merged transcript is empty.":
             return text("Das zusammengeführte Transkript ist leer.", "The merged transcript is empty.")
+        case "Die Notiz konnte nicht geschrieben werden (Platte voll oder Notizen-Ordner nicht erreichbar).", "The note could not be written (disk full or notes folder not reachable).":
+            return text("Die Notiz konnte nicht geschrieben werden (Platte voll oder Notizen-Ordner nicht erreichbar).", "The note could not be written (disk full or notes folder not reachable).")
+        case "Die Notiz ist fertig, aber das Audio kam nicht ins Archiv (Platte angesteckt?).", "The note is done, but the audio did not reach the archive (is the disk connected?).":
+            return text("Die Notiz ist fertig, aber das Audio kam nicht ins Archiv (Platte angesteckt?).", "The note is done, but the audio did not reach the archive (is the disk connected?).")
         default:
             return text("Verarbeitung fehlgeschlagen. Details stehen im Verarbeitungsprotokoll.", "Processing failed. See the processing log for details.")
         }

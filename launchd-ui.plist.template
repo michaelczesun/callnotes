@@ -20,8 +20,8 @@
 	<key>LimitLoadToSessionType</key>
 	<string>Aqua</string>
 	<key>StandardOutPath</key>
-	<string>__HOME__/CallNotes/log/ui.log</string>
+	<string>__HOME__/Library/Logs/CallNotes/ui.log</string>
 	<key>StandardErrorPath</key>
-	<string>__HOME__/CallNotes/log/ui.log</string>
+	<string>__HOME__/Library/Logs/CallNotes/ui.log</string>
 </dict>
 </plist>

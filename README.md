@@ -64,8 +64,11 @@ A finished Markdown note, ~1 minute later:
 
 Everything lives in the menu bar (phone icon):
 
+- **Asks before it keeps anything**: once both sides are talking, a popup asks whether to
+  record. The beginning is already included; with *No*, or if it never sounds like a call
+  (voice message, test, forgotten tab), nothing is kept
 - **Live view during a call** — two animated level tracks (you + caller), call timer,
-  and a popup to type in participant names while you still remember them
+  and fields for participant names while you still remember them
 - **Processing status** after hangup (transcribing → speaker detection → AI summary)
 - **Speaker assignment** for conferences: play a voice snippet per detected speaker,
   pick the name from a dropdown (Claude pre-suggests names it heard in the call)
@@ -194,7 +197,7 @@ bash callnotes-sync.sh      # mirror notes + audio to the external drive
   "Screen & System Audio Recording" list:** that's fine — on newer macOS
   versions tap-based apps may appear under **"System Audio Recording Only"**
   instead, or not be listed at all despite being granted. The source of truth is
-  the daemon log: `grep "Self-Test" ~/CallNotes/log/callwatch.log` — "Systemaudio-Tap ok"
+  the daemon log: `grep "Self-Test" ~/Library/Logs/CallNotes/callwatch.log` — "Systemaudio-Tap ok"
   means recording works.
 - **The system-audio dialog never appears (mic dialog works) — and other
   tap-based tools fail on your Mac too:** that's a machine-level issue, not this
@@ -204,13 +207,13 @@ bash callnotes-sync.sh      # mirror notes + audio to the external drive
   Macs, a stuck permission database can be reset with
   `tccutil reset ScreenCapture at.dasgeht.calltap`, then request again via the
   wizard button. The daemon log names the exact error code:
-  `grep "Tap verweigert" ~/CallNotes/log/callwatch.log`.
+  `grep "Tap verweigert" ~/Library/Logs/CallNotes/callwatch.log`.
 - **System track is silent (-91 dB):** the tap API returns *silence, not an error*,
   when the System Audio Recording permission is missing. Check System Settings →
   Privacy & Security → Screen & System Audio Recording → calltap.
 - **No permission dialog ever appeared:** calltap must run as an app bundle via
   launchd (a bare CLI binary has no prompt identity). `./install.sh` handles this.
-- **Recording never starts:** `tail -f ~/CallNotes/log/callwatch.log` — if it logs
+- **Recording never starts:** `tail -f ~/Library/Logs/CallNotes/callwatch.log` — if it logs
   *"Mikro aktiv bei nicht gelisteter App"*, add that bundle ID to `apps`.
 - **Caller audio missing in Electron apps** (WhatsApp/Discord/Teams): audio often
   plays in a helper process; `tapScope: "app"` covers the whole app family. If it
@@ -265,9 +268,9 @@ in seconds; nothing is downloaded except the Whisper and diarization models.
 <summary><b>I opened Teams/WhatsApp and nothing happened?</b></summary>
 <br>
 
-That's expected: the popup and the recording start when a call is <b>actually
-running</b> (the app is using your microphone) — not when you merely open the
-app. Call someone and watch the menu bar icon change. Also: CallNotes is a
+That's expected: the popup comes once <b>both sides have been heard</b>, usually within
+the first minute, not when you merely open the app. The beginning is in the recording
+anyway. Waiting alone in a meeting? It asks when someone joins. Also: CallNotes is a
 <b>menu bar app</b> (phone icon, top right) — since 1.2.1, double-clicking it in
 Finder opens the panel as a window, and the panel tells you whether the recorder
 service is running (green dot).

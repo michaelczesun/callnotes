@@ -4,6 +4,43 @@ All notable changes to CallNotes (macOS). Newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com); full notes per
 version are on the [Releases page](https://github.com/michaelczesun/callnotes/releases).
 
+## 1.8.0 — 2026-12-22
+Fewer popups, no torn or shifted recordings. Every rule was measured on 68 real recordings
+(40 calls, 28 other microphone uses) before it was built.
+### Changed
+- **Asks only when it sounds like a call.** An open microphone used to be enough for the
+  popup. Now the recorder listens along silently and asks once both sides have been heard:
+  all 40 calls recognised, 5 instead of 28 unnecessary popups (voice messages, dictation,
+  forgotten tabs). The beginning is always included. If it never sounds like a call,
+  nothing is kept.
+- **Test browsers are ignored**: headless or scripted browsers (Puppeteer, Playwright,
+  fake microphone) and browsers started by an AI coding session never trigger anything.
+- The popup no longer grabs the keyboard (Enter or Esc meant for another app used to
+  answer it) and goes away by itself after 30 s, when you hang up, or once you said yes.
+### Fixed
+- **Transcripts in the right order.** Some apps (Discord) stop their audio output during
+  pauses; those gaps were squeezed together, 100 s in one 34-min call, so answers showed up
+  before the questions. Both tracks now follow the clock.
+- **One call stays one recording.** Muting or reconnecting for up to 40 s no longer splits
+  it (7-32 s in real calls), and a pause may last 5 min instead of 60 s. What runs on after
+  hanging up is cut off again.
+- With two apps holding the microphone, the one with the actual call is recorded. A
+  declined or forgotten tab no longer blocks a real call.
+- After a reboot in the middle of a call or of processing, it continues by itself.
+- **The API fallback for summaries works again.** It had always failed: `/chat/completions`
+  was appended twice. Long calls are summarised in parts when the API has a size limit, and
+  the log names the actual reason of a failure.
+- The raw recording is only deleted once the note is written and the audio archive is
+  complete. The archive no longer ends with the shorter track.
+- Two processing runs can no longer block each other or run twice.
+- A remark by the AI above the heading no longer becomes the note's title.
+- "Discard" moves failed recordings to the Trash instead of deleting them.
+- `install.sh` keeps the service logs in `~/Library/Logs/CallNotes`; with `~/CallNotes` on
+  an external disk launchd refused to start the services.
+### Tests
+- `bash tests/run-call-detection.sh`: call detection, the recorder loop with simulated apps,
+  processing and the API fallback (no recording, no push, no network).
+
 ## 1.7.0 — 2026-12-18
 ### Added
 - **Asks before recording.** When a call starts, the popup asks "Call detected — record
