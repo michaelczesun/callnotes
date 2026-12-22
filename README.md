@@ -208,6 +208,10 @@ bash callnotes-sync.sh      # mirror notes + audio to the external drive
   `tccutil reset ScreenCapture at.dasgeht.calltap`, then request again via the
   wizard button. The daemon log names the exact error code:
   `grep "Tap verweigert" ~/Library/Logs/CallNotes/callwatch.log`.
+- **macOS asks for every permission again after each update:** run
+  `./stable-signing.sh` once, then `bash build.sh`. It creates a self-made
+  certificate in its own keychain (`~/.config/callnotes/signing`), so macOS keeps
+  recognising the app. You are asked one last time, then updates stay quiet.
 - **System track is silent (-91 dB):** the tap API returns *silence, not an error*,
   when the System Audio Recording permission is missing. Check System Settings →
   Privacy & Security → Screen & System Audio Recording → calltap.

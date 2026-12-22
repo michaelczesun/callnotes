@@ -4,7 +4,14 @@ All notable changes to CallNotes (macOS). Newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com); full notes per
 version are on the [Releases page](https://github.com/michaelczesun/callnotes/releases).
 
-## Unreleased
+## 1.8.2 — 2026-12-22
+### Added
+- **Updates no longer reset the macOS permissions** once you have run `./stable-signing.sh`.
+  It creates a self-made certificate in its own keychain (`~/.config/callnotes/signing`, stays
+  on your Mac, login keychain untouched, nothing is marked as trusted). Without it every build
+  is a different program to macOS.
+- When the signature is new, the recorder asks for microphone, system audio and folder access
+  together at start instead of spread over the first call.
 ### Fixed
 - `build.sh` no longer swaps the recorder while a call is being recorded or processed, and
   restarts the services right after. Swapping it underneath made macOS ask for every

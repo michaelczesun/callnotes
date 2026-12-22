@@ -29,6 +29,18 @@ stop_if_busy() {
   exit 1
 }
 stop_if_busy
+
+# Mit eigenem Zertifikat (stable-signing.sh) bleibt CallNotes fuer macOS dasselbe Programm,
+# die Freigaben ueberleben Updates. Ohne: ad hoc wie bisher.
+SIGNING="${CALLNOTES_SIGNING:-$HOME/.config/callnotes/signing}"
+sign() {   # sign <app> <kennung>
+  if [ -f "$SIGNING/identity" ]; then
+    security unlock-keychain -p "$(cat "$SIGNING/password")" "$SIGNING/callnotes.keychain-db"
+    codesign --force --keychain "$SIGNING/callnotes.keychain-db" -s "$(cat "$SIGNING/identity")" --identifier "$2" "$1"
+  else
+    codesign --force -s - --identifier "$2" "$1"
+  fi
+}
 NEW=$(mktemp -d); trap 'rm -rf "$NEW"' EXIT
 
 # App-Icon bei Bedarf erzeugen
@@ -49,7 +61,7 @@ rm -f "$APP/Contents/MacOS/calltap"
 cp "$NEW/calltap" "$APP/Contents/MacOS/calltap"
 cp calltap-Info.plist "$APP/Contents/Info.plist"
 cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns" 2>/dev/null || true
-codesign --force -s - --identifier at.dasgeht.calltap "$APP"
+sign "$APP" at.dasgeht.calltap
 echo "OK: $APP"
 
 # --- CallNotes.app (Menueleiste) -------------------------------------------------
@@ -59,8 +71,9 @@ rm -f "$APP2/Contents/MacOS/CallNotes"   # neue Datei = frische Signatur (s.o.)
 cp "$NEW/CallNotes" "$APP2/Contents/MacOS/CallNotes"
 cp CallNotes-Info.plist "$APP2/Contents/Info.plist"
 cp assets/AppIcon.icns "$APP2/Contents/Resources/AppIcon.icns" 2>/dev/null || true
-codesign --force -s - --identifier at.dasgeht.callnotes "$APP2"
+sign "$APP2" at.dasgeht.callnotes
 echo "OK: $APP2"
+[ -f "$SIGNING/identity" ] || echo "Tip: ./stable-signing.sh once, then macOS stops asking for all permissions after every update."
 
 # Laufende Dienste gleich auf die neue Version bringen (install.sh macht das selbst).
 if [ "${CALLNOTES_NO_RESTART:-0}" != "1" ]; then

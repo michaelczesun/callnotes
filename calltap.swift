@@ -1,4 +1,4 @@
-// calltap v1.8.1 — Telefonat-Recorder fuer macOS 14.2+ (Core-Audio Process Tap)
+// calltap v1.8.2 — Telefonat-Recorder fuer macOS 14.2+ (Core-Audio Process Tap)
 //
 // Nimmt bei Anrufen ZWEI getrennte Spuren auf:
 //   mic.caf    = Mikrofon (du)
@@ -101,6 +101,16 @@ func defaultOutputDeviceUID() throws -> String {
     let err = withUnsafeMutablePointer(to: &uidVal) { AudioObjectGetPropertyData(devID, &uidAddr, 0, nil, &usize, $0) }
     guard err == noErr, let u = uidVal?.takeRetainedValue() else { throw CalltapError("Device-UID nicht lesbar") }
     return u as String
+}
+
+/// Woran macOS die Freigaben festmacht: ad hoc der Hash der Datei, sonst Kennung + Zertifikat.
+func signingRequirement() -> String? {
+    var code: SecCode?, disk: SecStaticCode?, req: SecRequirement?, text: CFString?
+    guard SecCodeCopySelf([], &code) == errSecSuccess, let c = code,
+          SecCodeCopyStaticCode(c, [], &disk) == errSecSuccess, let d = disk,
+          SecCodeCopyDesignatedRequirement(d, [], &req) == errSecSuccess, let r = req,
+          SecRequirementCopyString(r, [], &text) == errSecSuccess else { return nil }
+    return text as String?
 }
 
 // MARK: - Systemaudio-Recorder (Process Tap -> Aggregate Device -> CAF)
@@ -541,6 +551,7 @@ struct WatchConfig {
     // Dasselbe fuer ein erkanntes Gespraech: echte Pausen dauerten bis 4:21 Min.
     var callSilenceStopSeconds = 300
     var recoverDelaySeconds = 60
+    var folders: [String] = []           // nur um deren Freigabe beim Start abzufragen
     var silenceThresholdDb = -50.0
     var outDir = "~/CallNotes"
     var postScript = ""
@@ -562,6 +573,7 @@ struct WatchConfig {
         if let v = obj["callGraceSeconds"] as? Int { c.callGraceSeconds = max(c.stopGraceSeconds, v) }
         if let v = obj["callSilenceStopSeconds"] as? Int { c.callSilenceStopSeconds = max(0, v) }
         if let v = obj["recoverDelaySeconds"] as? Int { c.recoverDelaySeconds = max(0, v) }
+        c.folders = ["notesDir", "audioDir", "mirrorDir"].compactMap { obj[$0] as? String }
         if let v = obj["maxHours"] as? Double { c.maxHours = v }
         if let v = obj["maxHours"] as? Int { c.maxHours = Double(v) }
         if let v = obj["silenceStopSeconds"] as? Int { c.silenceStopSeconds = max(0, v) }
@@ -798,6 +810,26 @@ func cmdWatch(configPath: String) {
     }
     if !MicRecorder.ensurePermission() {
         log("WARNUNG: keine Mikrofon-Freigabe — Systemeinstellungen > Datenschutz & Sicherheit > Mikrofon > calltap")
+    }
+    // Freigaben haengen an der Signatur. Ist sie neu, alle Fenster JETZT holen: Systemaudio
+    // fragt erst, wenn ein Tap wirklich laeuft, die Ordner erst nach dem Auflegen. Am
+    // 22.12.2026 stand eine Verarbeitung deshalb 38 Minuten.
+    let askedFile = stateDir.appendingPathComponent("permissions-asked")
+    if let id = signingRequirement(), (try? String(contentsOf: askedFile, encoding: .utf8)) != id {
+        log("Neue Signatur — Freigaben werden gesammelt abgefragt")
+        let probe = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("calltap-freigabe.caf")
+        let tap = SystemAudioRecorder()
+        do { try tap.start(processes: [], outURL: probe); Thread.sleep(forTimeInterval: 2) }
+        catch { log("WARNUNG Systemaudio-Probe: \(error)") }
+        tap.stop()
+        try? FileManager.default.removeItem(at: probe)
+        let folders = cfg.folders.map(expand)
+        DispatchQueue.global().async {   // ein offenes Fenster darf keinen Anruf verhindern
+            if !post.isEmpty { _ = try? FileHandle(forReadingFrom: URL(fileURLWithPath: post)).read(upToCount: 1) }
+            for f in folders where !f.isEmpty { _ = try? FileManager.default.contentsOfDirectory(atPath: f) }
+            try? id.write(to: askedFile, atomically: true, encoding: .utf8)
+            log("Freigaben abgefragt")
+        }
     }
     #endif
 
@@ -1125,7 +1157,7 @@ func cmdWatch(configPath: String) {
 
 func usage() -> Never {
     print("""
-    calltap v1.8.1 — Telefonat-Recorder (2 Spuren: Mikro + Systemaudio der Call-App)
+    calltap v1.8.2 — Telefonat-Recorder (2 Spuren: Mikro + Systemaudio der Call-App)
 
     Nutzung:
       calltap procs [--watch]                     Audio-Prozesse (wer nutzt das Mikro?)
