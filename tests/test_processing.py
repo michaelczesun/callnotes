@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -219,6 +220,43 @@ class Processing(unittest.TestCase):
         self.run_it(self.recording(), summarizer="openai", summarizerUrl=api.url, summarizerModel="m", summarizerApiKey="k")
         self.assertIn("anna", self.notes()[0].name, self.log)
         self.assertNotIn("zu kurz", self.notes()[0].read_text())
+
+    def claude(self, valid_token, login_ok):
+        """Schein-Claude: schreibt mit, womit er aufgerufen wurde, und nimmt nur das Erlaubte an."""
+        f = self.dir / "claude"
+        f.write_text('#!/bin/bash\ncat >/dev/null\nT="${CLAUDE_CODE_OAUTH_TOKEN:-login}"\n'
+                     f'echo "$T ${{ANTHROPIC_API_KEY:-keinkey}}" >> "{self.dir}/aufrufe"\n'
+                     f'if [ "$T" = "{valid_token}" ] || {{ [ "$T" = login ] && {"true" if login_ok else "false"}; }}; then\n'
+                     '  printf "# Telefonat Anna — 22.12.\\n\\n## Kurzfassung\\nPasst.\\n"\n'
+                     'else echo "Failed to authenticate: this login reached its time limit"; exit 1; fi\n')
+        f.chmod(0o755)
+        home = self.dir / "home"
+        (home / ".config/callnotes").mkdir(parents=True, exist_ok=True)
+        (home / ".config/callnotes/secrets.env").write_text('CLAUDE_CODE_OAUTH_TOKEN="jahres-token"\n')
+        return {"HOME": str(home), "ANTHROPIC_API_KEY": "guthaben", "CLAUDE_BIN": str(f)}
+
+    def summarize(self, env):
+        with unittest.mock.patch.dict(os.environ, env):
+            os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+            self.assertEqual(self.run_it(self.recording(), summarizer="claude"), 0, self.log)
+        return self.notes()[0].read_text(), (self.dir / "aufrufe").read_text().split("\n")[:-1]
+
+    def test_token_keeps_summaries_going_when_the_login_expired(self):
+        note, calls = self.summarize(self.claude("jahres-token", login_ok=False))
+        self.assertIn("Passt.", note, self.log)
+        self.assertEqual(calls, ["jahres-token keinkey"])
+        self.assertNotIn("jahres-token", self.log + note)
+
+    def test_rejected_token_falls_back_to_the_login(self):
+        note, calls = self.summarize(self.claude("anderer", login_ok=True))
+        self.assertIn("Passt.", note, self.log)
+        self.assertEqual(calls, ["jahres-token keinkey", "login guthaben"])
+
+    def test_note_is_written_when_both_are_rejected(self):
+        note, calls = self.summarize(self.claude("anderer", login_ok=False))
+        self.assertIn("nicht verfuegbar", note, self.log)
+        self.assertIn("machen wir so", note)
+        self.assertIn("Claude-Login abgelaufen", self.log)
 
     def test_date_in_the_title_comes_from_the_call(self):
         for given, lang, want in (("Telefonat Anna — ??.??", "de", "# Telefonat Anna — 22.12."),

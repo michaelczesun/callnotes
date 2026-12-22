@@ -346,6 +346,43 @@ summarize_openai() {
   return 1
 }
 
+# Ein Claude-Lauf. $1 = Token aus `claude setup-token` (leer = normales Login).
+run_claude() {
+  (
+    if [ -n "$1" ]; then
+      export CLAUDE_CODE_OAUTH_TOKEN="$1"
+      unset ANTHROPIC_API_KEY   # sonst liefe es ueber API-Guthaben statt ueber das Abo
+    fi
+    exec "$CLAUDE_BIN" -p --model sonnet < "$REC/prompt.txt" > "$SUMMARY" 2>>"$REC/claude.log"
+  ) &
+  local pid=$! w=0
+  while kill -0 $pid 2>/dev/null && [ $w -lt 300 ]; do sleep 1; w=$((w+1)); done
+  kill -0 $pid 2>/dev/null && { kill -9 $pid 2>/dev/null; say "  Claude-Timeout (300s)"; }
+  wait $pid 2>/dev/null && grep -q '^#' "$SUMMARY"
+}
+
+# Auth-Fehler von `claude -p` landen auf stdout (also in $SUMMARY), nicht nur im claude.log.
+claude_auth_failed() {
+  grep -qi "authenticate\|OAuth\|session expired\|not logged in\|log in" "$REC/claude.log" "$SUMMARY" 2>/dev/null
+}
+
+# Das normale Login haelt nur rund einen Monat, der Token ein Jahr. Deshalb zuerst der Token,
+# und nur wenn der abgelehnt wird, das Login.
+ask_claude() {
+  local token="${CLAUDE_CODE_OAUTH_TOKEN:-}"
+  if [ -z "$token" ] && [ -f "$SECRETS" ]; then
+    token=$(grep -m1 -E '^(export )?CLAUDE_CODE_OAUTH_TOKEN=' "$SECRETS" | cut -d= -f2- | tr -d "\"' \r" || true)
+  fi
+  if [ -n "$token" ]; then
+    run_claude "$token" && return 0
+    claude_auth_failed || return 1
+    say "  Claude-Token abgelehnt — versuche das normale Login (neuer Token: claude setup-token)"
+    unset CLAUDE_CODE_OAUTH_TOKEN
+    : > "$REC/claude.log"
+  fi
+  run_claude ""
+}
+
 make_summary() {
   [ "$SUMMARIZER" = "off" ] && return 1
   if [ "$SUMMARIZER" = "openai" ]; then
@@ -454,17 +491,11 @@ PROMPT
   if [ "$SUMMARIZER" = "openai" ]; then
     summarize_openai || return 1
   else
-    ( "$CLAUDE_BIN" -p --model sonnet < "$REC/prompt.txt" > "$SUMMARY" 2>>"$REC/claude.log" ) &
-    local pid=$! w=0
-    while kill -0 $pid 2>/dev/null && [ $w -lt 300 ]; do sleep 5; w=$((w+5)); done
-    kill -0 $pid 2>/dev/null && { kill -9 $pid 2>/dev/null; say "  Claude-Timeout (300s)"; }
-    if ! wait $pid 2>/dev/null || ! grep -q '^#' "$SUMMARY"; then
+    if ! ask_claude; then
       # Grund benennen (haeufigster Fall: CLI-Login abgelaufen) und LAUT warnen,
       # statt still eine Notiz ohne Zusammenfassung zu bauen.
       local why="Claude-Zusammenfassung fehlgeschlagen" why_code="failed"
-      # Auth-Fehler von `claude -p` landen auf stdout (also in $SUMMARY), nicht nur im
-      # claude.log — deshalb beide pruefen.
-      grep -qi "authenticate\|OAuth\|session expired\|not logged in\|log in" "$REC/claude.log" "$SUMMARY" 2>/dev/null \
+      claude_auth_failed \
         && { why="Claude-Login abgelaufen — im Terminal 'claude' neu einloggen"; why_code="login"; }
       say "  $why"
       # Fallback: konfigurierte KI-API (z.B. Groq), damit trotzdem eine Zusammenfassung entsteht.

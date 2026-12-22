@@ -182,7 +182,7 @@ nur lokal erfasst und nicht versendet.
 | `disabledApps` | deaktivierte Muster für die Einstellungsansicht; keine Sperrliste |
 | `tapScope` | `app` = nur die Call-App-Familie aufnehmen (Default), `global` = gesamtes Systemaudio |
 | `transcriber` / `groqApiKey` | `local` (whisper.cpp), `parakeet` (am schnellsten, `./install.sh --with-parakeet`) oder `groq` (Cloud) |
-| `summarizer` (+ `summarizerUrl/Model/ApiKey`) | `claude` (Claude Code CLI), `openai` (jede OpenAI-kompatible API inkl. Ollama/Groq/OpenRouter) oder `off` |
+| `summarizer` (+ `summarizerUrl/Model/ApiKey`) | `claude` (Claude Code CLI), `openai` (jede OpenAI-kompatible API inkl. Ollama/Groq/OpenRouter) oder `off`. Das Claude-Login läuft etwa einmal im Monat ab; dagegen hilft `claude setup-token` und die Zeile `CLAUDE_CODE_OAUTH_TOKEN=<Token>` in `~/.config/callnotes/secrets.env` (`chmod 600`) |
 | `noteSections` | welche Abschnitte die KI schreibt: Kurzfassung, Besprochen, To-dos, Follow-up-Mail |
 | `destinations` | zusätzliche Ablage: Apple Notes, Nextcloud (WebDAV), Notion |
 | `notesDir` / `audioDir` / `mirrorDir` | wohin Notizen, Audio und der Externe-Platte-Spiegel gehen |

@@ -4,6 +4,13 @@ All notable changes to CallNotes (macOS). Newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com); full notes per
 version are on the [Releases page](https://github.com/michaelczesun/callnotes/releases).
 
+## 1.8.1 — 2026-12-22
+### Fixed
+- **Summaries no longer stop when the Claude login expires** (about once a month). If a
+  long-lived token from `claude setup-token` is stored as `CLAUDE_CODE_OAUTH_TOKEN=...` in
+  `~/.config/callnotes/secrets.env`, it is used first, then the normal login, then the
+  fallback API. The token is only handed to the Claude process and never logged.
+
 ## 1.8.0 — 2026-12-22
 Fewer popups, no torn or shifted recordings. Every rule was measured on 68 real recordings
 (40 calls, 28 other microphone uses) before it was built.

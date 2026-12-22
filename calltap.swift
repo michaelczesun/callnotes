@@ -1,4 +1,4 @@
-// calltap v1.8.0 — Telefonat-Recorder fuer macOS 14.2+ (Core-Audio Process Tap)
+// calltap v1.8.1 — Telefonat-Recorder fuer macOS 14.2+ (Core-Audio Process Tap)
 //
 // Nimmt bei Anrufen ZWEI getrennte Spuren auf:
 //   mic.caf    = Mikrofon (du)
@@ -1125,7 +1125,7 @@ func cmdWatch(configPath: String) {
 
 func usage() -> Never {
     print("""
-    calltap v1.8.0 — Telefonat-Recorder (2 Spuren: Mikro + Systemaudio der Call-App)
+    calltap v1.8.1 — Telefonat-Recorder (2 Spuren: Mikro + Systemaudio der Call-App)
 
     Nutzung:
       calltap procs [--watch]                     Audio-Prozesse (wer nutzt das Mikro?)

@@ -175,7 +175,7 @@ capture output locally and do not send notifications.
 | `disabledApps` | disabled patterns retained by the settings UI; not a denylist |
 | `tapScope` | `app` = record only the call app family (default), `global` = all system audio |
 | `transcriber` / `groqApiKey` | `local` (whisper.cpp), `parakeet` (fastest, `./install.sh --with-parakeet`) or `groq` (cloud) |
-| `summarizer` (+ `summarizerUrl/Model/ApiKey`) | `claude` (Claude Code CLI), `openai` (any OpenAI-compatible API incl. Ollama/Groq/OpenRouter) or `off` |
+| `summarizer` (+ `summarizerUrl/Model/ApiKey`) | `claude` (Claude Code CLI), `openai` (any OpenAI-compatible API incl. Ollama/Groq/OpenRouter) or `off`. The Claude login expires about once a month; to avoid that, run `claude setup-token` and put `CLAUDE_CODE_OAUTH_TOKEN=<token>` into `~/.config/callnotes/secrets.env` (`chmod 600`) |
 | `noteSections` | which sections Claude writes: summary, discussed, todos, follow-up email |
 | `destinations` | extra delivery: Apple Notes, Nextcloud (WebDAV), Notion |
 | `notesDir` / `audioDir` / `mirrorDir` | where notes, audio and the external-drive mirror go |
