@@ -34,6 +34,7 @@ Fewer popups, no torn or shifted recordings. Every rule was measured on 68 real 
   complete. The archive no longer ends with the shorter track.
 - Two processing runs can no longer block each other or run twice.
 - A remark by the AI above the heading no longer becomes the note's title.
+- The date in the note's title comes from the call, not from the AI (one title read "??.??").
 - "Discard" moves failed recordings to the Trash instead of deleting them.
 - `install.sh` keeps the service logs in `~/Library/Logs/CallNotes`; with `~/CallNotes` on
   an external disk launchd refused to start the services.

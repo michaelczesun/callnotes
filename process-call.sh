@@ -394,7 +394,7 @@ Unklares als [unklar] markieren, NIE raten.
 
 Antworte NUR mit Markdown in exakt dieser Struktur (keine Vorrede, kein Codeblock):
 
-# Telefonat <Name der Gegenseite oder Thema> — <TT.MM.>
+# Telefonat <Name der Gegenseite oder Thema> — $TITLE_DATE
 $structure
 Halte dich strikt ans Transkript, erfinde nichts dazu.
 
@@ -441,7 +441,7 @@ acoustically unclear parts as [unclear], NEVER guess.
 
 Reply ONLY with Markdown in exactly this structure (no preamble, no code block):
 
-# Call with <name of the other party or topic> — <MM/DD>
+# Call with <name of the other party or topic> — $TITLE_DATE
 $structure
 Stick strictly to the transcript; invent nothing.
 
@@ -485,7 +485,14 @@ PROMPT
 
 phase "$T_PH_AI"
 say "Zusammenfassung ($SUMMARIZER) …"
+if [ "$LANG_CFG" = "de" ]; then
+  TITLE_DATE="${DATE_PART:8:2}.${DATE_PART:5:2}."
+else
+  TITLE_DATE="${DATE_PART:5:2}/${DATE_PART:8:2}"
+fi
+AI_TITLE=1
 if ! make_summary; then
+  AI_TITLE=0
   [ "$SUMMARIZER" = "off" ] && say "  KI-Zusammenfassung deaktiviert — Notiz mit Transkript" || say "  KI nicht verfuegbar — Notiz ohne Zusammenfassung"
   if [ "$LANG_CFG" = "de" ]; then
     {
@@ -508,6 +515,11 @@ fi
 # sonst Titel, Dateiname und Push-Text.
 if grep -q '^# ' "$SUMMARY"; then
   sed -n '/^# /,$p' "$SUMMARY" > "$SUMMARY.tmp" && mv "$SUMMARY.tmp" "$SUMMARY"
+  # Das Datum im Titel kommt vom Anruf, nicht von der KI (die schrieb schon "??.??" hin).
+  if [ "$AI_TITLE" = "1" ]; then
+    sed -E -e '1s#[[:space:]]*(—|–|-)[[:space:]]*<?[0-9?TMD]{1,4}[./-][0-9?TMD./-]*>?[[:space:]]*$##' \
+           -e "1s#[[:space:]]*\$# — $TITLE_DATE#" "$SUMMARY" > "$SUMMARY.tmp" && mv "$SUMMARY.tmp" "$SUMMARY"
+  fi
 fi
 
 # KI-Namensvorschlaege ("ZUORDNUNG:/MAPPING: Sprecher 1=Stefan; ...") extrahieren + aus Notiz strippen

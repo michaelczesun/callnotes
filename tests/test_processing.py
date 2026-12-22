@@ -220,6 +220,22 @@ class Processing(unittest.TestCase):
         self.assertIn("anna", self.notes()[0].name, self.log)
         self.assertNotIn("zu kurz", self.notes()[0].read_text())
 
+    def test_date_in_the_title_comes_from_the_call(self):
+        for given, lang, want in (("Telefonat Anna — ??.??", "de", "# Telefonat Anna — 22.12."),
+                                  ("Telefonat Anna — 03.01.", "de", "# Telefonat Anna — 22.12."),
+                                  ("Telefonat Anna — <TT.MM.>", "de", "# Telefonat Anna — 22.12."),
+                                  ("Telefonat Angebot A-12", "de", "# Telefonat Angebot A-12 — 22.12."),
+                                  ("Call with Anna — 01/03", "en", "# Call with Anna — 12/22")):
+            with self.subTest(given):
+                api = FakeAPI(lambda p, n: (200, f"# {given}\n\n## Kurzfassung\nGut.", {}))
+                before = set(self.notes())
+                self.run_it(self.recording(), summarizer="openai", summarizerUrl=api.url, summarizerModel="m",
+                            summarizerApiKey="k", language=lang, uiLanguage=lang)
+                api.close()
+                new = [n for n in self.notes() if n not in before]
+                self.assertEqual(len(new), 1, self.log)
+                self.assertIn(want, new[0].read_text().splitlines())
+
 
 if __name__ == "__main__":
     unittest.main()
