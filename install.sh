@@ -23,7 +23,7 @@ if [ ${#missing[@]} -gt 0 ]; then
 fi
 
 # 2) Bauen
-bash build.sh
+CALLNOTES_NO_RESTART=1 bash build.sh
 # Migration: alte Kopie im Benutzer-Programme-Ordner entfernen (CallNotes wohnt
 # seit 1.2.x in /Applications — eine liegengebliebene alte App zeigt alte Bugs)
 rm -rf "$HOME/Applications/CallNotes.app" 2>/dev/null || true

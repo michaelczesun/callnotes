@@ -4,6 +4,14 @@ All notable changes to CallNotes (macOS). Newest first.
 Format follows [Keep a Changelog](https://keepachangelog.com); full notes per
 version are on the [Releases page](https://github.com/michaelczesun/callnotes/releases).
 
+## Unreleased
+### Fixed
+- `build.sh` no longer swaps the recorder while a call is being recorded or processed, and
+  restarts the services right after. Swapping it underneath made macOS ask for every
+  permission again, and processing waited until somebody clicked (38 min in one case).
+- Apple Notes gets 5 min instead of 60 s to take in a long note, and the log names the
+  actual error instead of guessing at a missing permission.
+
 ## 1.8.1 — 2026-12-22
 ### Fixed
 - **Summaries no longer stop when the Claude login expires** (about once a month). If a

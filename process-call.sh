@@ -704,16 +704,25 @@ body = text.split("---", 2)[-1].strip()  # ohne Frontmatter
 print(html.escape(body).replace("\n", "<br>"))
 PY
 )
-  osascript - "$TITLE" "$HTML_BODY" >/dev/null 2>&1 <<'OSA' && say "Apple Notes: abgelegt" || say "Apple Notes fehlgeschlagen (Automation-Freigabe fuer calltap pruefen)"
+  # Ohne "with timeout" gibt AppleScript nach 60 s auf; Notizen braucht bei langen
+  # Gespraechen und wenig Speicher manchmal laenger.
+  if NOTES_ERR=$(osascript - "$TITLE" "$HTML_BODY" 2>&1 >/dev/null <<'OSA'
 on run argv
   set t to item 1 of argv
   set b to item 2 of argv
-  tell application "Notes"
-    if not (exists folder "CallNotes") then make new folder with properties {name:"CallNotes"}
-    tell folder "CallNotes" to make new note with properties {body:("<h1>" & t & "</h1>" & b)}
-  end tell
+  with timeout of 300 seconds
+    tell application "Notes"
+      if not (exists folder "CallNotes") then make new folder with properties {name:"CallNotes"}
+      tell folder "CallNotes" to make new note with properties {body:("<h1>" & t & "</h1>" & b)}
+    end tell
+  end timeout
 end run
 OSA
+  ); then
+    say "Apple Notes: abgelegt"
+  else
+    say "Apple Notes fehlgeschlagen: $(printf '%s' "$NOTES_ERR" | tail -1 | cut -c1-160)"
+  fi
 fi
 
 # Nextcloud (WebDAV): Creds aus den Einstellungen, Fallback secrets.env
